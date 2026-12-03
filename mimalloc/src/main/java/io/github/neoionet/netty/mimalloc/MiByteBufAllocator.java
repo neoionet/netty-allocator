@@ -60,10 +60,7 @@ public final class MiByteBufAllocator extends AbstractByteBufAllocator
      * Creates a new instance of {@code MiByteBufAllocator} with the specified preference for direct buffers.
      */
     public MiByteBufAllocator(boolean preferDirect) {
-        super(preferDirect);
-        final Builder builder = builder();
-        direct = new MiMallocByteBufAllocator(new DirectChunkAllocator(this), builder, AllocType.DIRECT);
-        heap = new MiMallocByteBufAllocator(new HeapChunkAllocator(this), builder, AllocType.HEAP);
+        this(preferDirect, builder());
     }
 
     private MiByteBufAllocator(boolean preferDirect, Builder builder) {
