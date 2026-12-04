@@ -286,9 +286,9 @@ public class ByteBufAllocatorAllocPatternBenchmark {
             }
             if (allocator instanceof MiByteBufAllocator) {
                 if (benchmarkParams.getBenchmark().contains("directAllocation")) {
-                    usedMem = ((MiByteBufAllocator) allocator).usedDirectMemory();
+                    usedMem = ((MiByteBufAllocator) allocator).metric().usedDirectMemory();
                 } else {
-                    usedMem = ((MiByteBufAllocator) allocator).usedHeapMemory();
+                    usedMem = ((MiByteBufAllocator) allocator).metric().usedHeapMemory();
                 }
 
             }

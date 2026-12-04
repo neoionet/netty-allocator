@@ -138,6 +138,19 @@ final class MiMallocByteBufAllocator {
     private static final int HEAP_GENERIC_COLLECT_COUNT = 10000;
 
     private final AtomicLong usedMemory = new AtomicLong();
+    private final AtomicLong usedHugeMemory = new AtomicLong();
+    private final AtomicLong localHeapsCount = new AtomicLong();
+    private final AtomicLong heapAbandonCount = new AtomicLong();
+    private final AtomicInteger sharedHeapsCount = new AtomicInteger();
+    private final AtomicLong normalSegmentAllocCount = new AtomicLong();
+    private final AtomicLong normalSegmentDeallocCount = new AtomicLong();
+    private final AtomicLong normalSegmentCacheHitCount = new AtomicLong();
+    private final AtomicLong normalSegmentCacheReturnCount = new AtomicLong();
+    private final AtomicLong normalSegmentReclaimCount = new AtomicLong();
+    private final AtomicLong hugeSegmentAllocCount = new AtomicLong();
+    private final AtomicLong hugeSegmentDeallocCount = new AtomicLong();
+    private final AtomicLong sharedHeapContentionFallbackCount = new AtomicLong();
+    private final AtomicLong chunkAllocationOomCount = new AtomicLong();
 
     private final SharedHeapWrap[] sharedHeapWraps;
 
@@ -288,6 +301,7 @@ final class MiMallocByteBufAllocator {
             @Override
             protected LocalHeap initialValue() {
                 LocalHeap heap = new LocalHeap(MiMallocByteBufAllocator.this, null);
+                localHeapsCount.incrementAndGet();
                 heap.ensureIdleTick();
                 return heap;
             }
@@ -297,7 +311,11 @@ final class MiMallocByteBufAllocator {
                 // No tick for a heap being abandoned: neither from this thread, nor woken by a freeing thread.
                 heap.unSupportLocalThreadTrim = true;
                 heap.trimExecutor = null;
-                heap.heapCollect(ABANDON);
+                try {
+                    heap.heapCollect(ABANDON);
+                } finally {
+                    localHeapsCount.decrementAndGet();
+                }
             }
         };
         this.sharedHeapWraps = new SharedHeapWrap[maxSharedHeapWrapsLengthParam];
@@ -306,6 +324,7 @@ final class MiMallocByteBufAllocator {
         }
         // Init the first heap.
         sharedHeapWraps[0].heap = new LocalHeap(this, sharedHeapWraps[0]);
+        sharedHeapsCount.incrementAndGet();
         this.heapsScanLength = new AtomicInteger(1);
         if (logger.isDebugEnabled()) {
             logger.debug("allocType: " + allocType + ", effective segmentSizeInMiB: {}, instance: {}",
@@ -856,6 +875,7 @@ final class MiMallocByteBufAllocator {
             boolean isAbandon = collectType == ABANDON;
             // If during abandoning, mark all pages to no longer add to the delayed-free list
             if (isAbandon) {
+                allocator.heapAbandonCount.incrementAndGet();
                 if (!allocator.heapIdleTrimParam) {
                     this.freeSegmentsOnAbandon = true;
                 }
@@ -1051,6 +1071,8 @@ final class MiMallocByteBufAllocator {
         private Page createHugePage(int size) {
             // Allocate the segment.
             AbstractByteBuf buf = allocator.newChunk(size, false, this);
+            allocator.usedHugeMemory.addAndGet(size);
+            allocator.hugeSegmentAllocCount.incrementAndGet();
             assert buf != null;
             // huge segment only needs 1 slice.
             Segment segment = new Segment(allocator, size, 1, SEGMENT_HUGE, buf, this);
@@ -1456,6 +1478,7 @@ final class MiMallocByteBufAllocator {
         // Reclaim an abandoned segment; returns null if the segment was freed.
         // Return `RECLAIMED_SEGMENT_FLAG` if it reclaimed a page of the right block size that was not full.
         private Object segmentReclaim(Segment segment, int requestedBlockSize, boolean checkRightPageReclaimed) {
+            this.allocator.normalSegmentReclaimCount.incrementAndGet();
             segment.ownerThreadId = Thread.currentThread().getId();
             segment.ownerHeap = this;
             segment.abandonedVisits = 0;
@@ -1545,6 +1568,7 @@ final class MiMallocByteBufAllocator {
                     segment.ownerThreadId = NO_OWNER_THREAD_ID;
                     allocator.reservedNormalSegmentDeque.offerFirst(segment);
                     allocator.reservedNormalSegmentCount.incrementAndGet();
+                    allocator.normalSegmentCacheReturnCount.incrementAndGet();
                     return;
                 }
             }
@@ -1721,8 +1745,10 @@ final class MiMallocByteBufAllocator {
                 allocator.triggerSharedHeapsAndCacheSegmentsTrimIfNeeded();
                 segment = new Segment(allocator, segmentSizeInBytesParam, allocator.sliceCountParam, SEGMENT_NORMAL,
                         chunk, this);
+                allocator.normalSegmentAllocCount.incrementAndGet();
             } else {
                 allocator.reservedNormalSegmentCount.decrementAndGet();
+                allocator.normalSegmentCacheHitCount.incrementAndGet();
                 segment.ownerThreadId = Thread.currentThread().getId();
                 segment.ownerHeap = this;
                 segment.abandonedVisits = 0;
@@ -1740,6 +1766,8 @@ final class MiMallocByteBufAllocator {
             if (buf == null) {
                 return null; // Signal OOM
             }
+            allocator.usedHugeMemory.addAndGet(segmentSize);
+            allocator.hugeSegmentAllocCount.incrementAndGet();
             // huge segment only needs 1 slice.
             Segment segment = new Segment(allocator, segmentSize, 1, SEGMENT_HUGE, buf, this);
             // Allocate a huge page which spans the entire segment.
@@ -2542,12 +2570,14 @@ final class MiMallocByteBufAllocator {
         try {
             buf = chunkAllocator.allocate(size, size);
         } catch (OutOfMemoryError e) {
+            chunkAllocationOomCount.incrementAndGet();
             OutOfMemoryError outOfMemoryError = e;
             // The cache may hold the memory this needs: try to free that much and try once more.
             if (tryFreeReservedSegments(size)) {
                 try {
                     buf = chunkAllocator.allocate(size, size);
                 } catch (OutOfMemoryError e2) {
+                    chunkAllocationOomCount.incrementAndGet();
                     if (e2 != e) {
                         e2.addSuppressed(e);
                     }
@@ -2739,12 +2769,105 @@ final class MiMallocByteBufAllocator {
             AbstractByteBuf delegate = this.delegate;
             assert delegate != null;
             delegate.release();
-            this.parent.usedMemory.addAndGet(-this.segmentSize);
+            MiMallocByteBufAllocator allocator = this.parent;
+            if (this.kind == SEGMENT_HUGE) {
+                allocator.usedHugeMemory.addAndGet(-this.segmentSize);
+                allocator.hugeSegmentDeallocCount.incrementAndGet();
+            } else {
+                allocator.normalSegmentDeallocCount.incrementAndGet();
+            }
+            allocator.usedMemory.addAndGet(-this.segmentSize);
         }
     }
 
+    // gauge
     long usedMemory() {
         return usedMemory.get();
+    }
+
+    // config
+    int normalSegmentSize() {
+        return segmentSizeInBytesParam;
+    }
+
+    // config
+    long maxSegmentCacheSize() {
+        return (long) maxCacheSegmentsCountParam * (long) segmentSizeInBytesParam;
+    }
+
+    // gauge
+    int numCachedSegments() {
+        return reservedNormalSegmentCount.get();
+    }
+
+    // gauge
+    long numAbandonedSegments() {
+        return abandonedSegmentCount.get();
+    }
+
+    // gauge
+    long usedHugeMemory() {
+        return usedHugeMemory.get();
+    }
+
+    // gauge
+    long numLocalHeaps() {
+        return localHeapsCount.get();
+    }
+
+    // gauge
+    int numSharedHeaps() {
+        return sharedHeapsCount.get();
+    }
+
+    // counter
+    long normalSegmentAllocations() {
+        return normalSegmentAllocCount.get();
+    }
+
+    // counter
+    long normalSegmentDeallocations() {
+        return normalSegmentDeallocCount.get();
+    }
+
+    // counter
+    long normalSegmentCacheHits() {
+        return normalSegmentCacheHitCount.get();
+    }
+
+    // counter
+    long normalSegmentCacheReturns() {
+        return normalSegmentCacheReturnCount.get();
+    }
+
+    // counter
+    long normalSegmentReclaims() {
+        return normalSegmentReclaimCount.get();
+    }
+
+    // counter
+    long hugeSegmentAllocations() {
+        return hugeSegmentAllocCount.get();
+    }
+
+    // counter
+    long hugeSegmentDeallocations() {
+        return hugeSegmentDeallocCount.get();
+    }
+
+    // counter
+    long sharedHeapContentionFallbacks() {
+        return sharedHeapContentionFallbackCount.get();
+    }
+
+    // counter
+    long heapAbandons() {
+        return heapAbandonCount.get();
+    }
+
+    // counter
+    long chunkAllocationOoms() {
+        return chunkAllocationOomCount.get();
     }
 
     // Free a block.
@@ -2950,6 +3073,7 @@ final class MiMallocByteBufAllocator {
                     }
                 }
             } while (ableExpansion && ++expansions <= 3 && tryExpandHeapsScanLength(currentHeapsScanLength));
+            sharedHeapContentionFallbackCount.incrementAndGet();
         }
         assert this.sharedHeapWraps[0] != null && this.sharedHeapWraps[0].heap != null;
         LocalHeap heap = this.sharedHeapWraps[0].heap;
@@ -2962,6 +3086,7 @@ final class MiMallocByteBufAllocator {
         LocalHeap heap = sharedHeapWrap.heap;
         if (heap == null) {
             heap = sharedHeapWrap.heap = new LocalHeap(this, sharedHeapWrap);
+            sharedHeapsCount.incrementAndGet();
         }
         return heap;
     }
