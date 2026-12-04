@@ -141,7 +141,7 @@ final class MiMallocByteBufAllocator {
     private final AtomicLong usedHugeMemory = new AtomicLong();
     private final AtomicLong localHeapsCount = new AtomicLong();
     private final AtomicLong heapAbandonCount = new AtomicLong();
-    private final AtomicInteger sharedHeapsCount = new AtomicInteger();
+    private final AtomicLong sharedHeapsCount = new AtomicLong();
     private final AtomicLong normalSegmentAllocCount = new AtomicLong();
     private final AtomicLong normalSegmentDeallocCount = new AtomicLong();
     private final AtomicLong normalSegmentCacheHitCount = new AtomicLong();
@@ -2816,7 +2816,7 @@ final class MiMallocByteBufAllocator {
     }
 
     // gauge
-    int numSharedHeaps() {
+    long numSharedHeaps() {
         return sharedHeapsCount.get();
     }
 

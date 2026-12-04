@@ -9,8 +9,8 @@
         <version>1.2.19.Final-SNAPSHOT</version>
     </parent>
 
-    <name>micrometer</name>
-    <artifactId>micrometer</artifactId>
+    <name>mimalloc-micrometer</name>
+    <artifactId>mimalloc-micrometer</artifactId>
     <description>Micrometer binder for the metrics of MiByteBufAllocator</description>
     <packaging>jar</packaging>
 

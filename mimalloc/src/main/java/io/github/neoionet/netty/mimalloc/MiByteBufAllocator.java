@@ -5,10 +5,10 @@ import io.netty.buffer.AbstractByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufAllocatorMetricProvider;
+import io.netty.buffer.ByteBufAllocatorMetric;
 import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.buffer.UnpooledDirectByteBuf;
 import io.netty.buffer.UnpooledHeapByteBuf;
-import io.netty.util.internal.ObjectUtil;
 import io.netty.util.internal.PlatformDependent;
 import io.netty.util.internal.UnstableApi;
 import io.netty.util.internal.logging.InternalLogger;
@@ -43,7 +43,8 @@ import static io.github.neoionet.netty.mimalloc.MiMallocOption.calculateSegmentC
  * See the {@link MiMallocByteBufAllocator} class documentation for implementation details.
  */
 @UnstableApi
-public final class MiByteBufAllocator extends AbstractByteBufAllocator implements ByteBufAllocatorMetricProvider {
+public final class MiByteBufAllocator extends AbstractByteBufAllocator
+        implements ByteBufAllocatorMetricProvider, ByteBufAllocatorMetric {
 
     private final MiMallocByteBufAllocator direct;
     private final MiMallocByteBufAllocator heap;
@@ -88,6 +89,20 @@ public final class MiByteBufAllocator extends AbstractByteBufAllocator implement
     @Override
     public MiByteBufAllocatorMetric metric() {
         return metric;
+    }
+
+    /** @deprecated use {@code metric().usedDirectMemory()} */
+    @Deprecated
+    @Override
+    public long usedDirectMemory() {
+        return metric().usedDirectMemory();
+    }
+
+    /** @deprecated use {@code metric().usedHeapMemory()} */
+    @Deprecated
+    @Override
+    public long usedHeapMemory() {
+        return metric().usedHeapMemory();
     }
 
     private static boolean defaultPreferDirect() {

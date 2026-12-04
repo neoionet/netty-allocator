@@ -1,10 +1,11 @@
 package io.github.neoionet.netty.mimalloc;
 
 import io.netty.buffer.ByteBufAllocatorMetric;
-import io.netty.util.internal.ObjectUtil;
+import io.netty.util.internal.UnstableApi;
 
 import java.util.Objects;
 
+@UnstableApi
 public final class MiByteBufAllocatorMetric implements ByteBufAllocatorMetric {
 
     private final MiMallocByteBufAllocatorMetric directMetric;
@@ -31,6 +32,11 @@ public final class MiByteBufAllocatorMetric implements ByteBufAllocatorMetric {
 
     public MiMallocByteBufAllocatorMetric heapMetric() {
         return heapMetric;
+    }
+
+    @Override
+    public String toString() {
+        return "MiByteBufAllocatorMetric(direct: " + directMetric + "; heap: " + heapMetric + ')';
     }
 
     public static final class MiMallocByteBufAllocatorMetric {
@@ -78,7 +84,7 @@ public final class MiByteBufAllocatorMetric implements ByteBufAllocatorMetric {
         }
 
         // gauge
-        public int numSharedHeaps() {
+        public long numSharedHeaps() {
             return allocator.numSharedHeaps();
         }
 
@@ -130,6 +136,23 @@ public final class MiByteBufAllocatorMetric implements ByteBufAllocatorMetric {
         // counter
         public long chunkAllocationOoms() {
             return allocator.chunkAllocationOoms();
+        }
+
+        @Override
+        public String toString() {
+            return "usedMemory: " + usedMemory()
+                    + ", usedHugeMemory: " + usedHugeMemory()
+                    + ", segmentSize: " + normalSegmentSize()
+                    + ", cachedSegments: " + numCachedSegments()
+                    + ", abandonedSegments: " + numAbandonedSegments()
+                    + ", localHeaps: " + numLocalHeaps()
+                    + ", sharedHeaps: " + numSharedHeaps()
+                    + ", normalSegmentAllocations: " + normalSegmentAllocations()
+                    + ", normalSegmentDeallocations: " + normalSegmentDeallocations()
+                    + ", hugeSegmentAllocations: " + hugeSegmentAllocations()
+                    + ", hugeSegmentDeallocations: " + hugeSegmentDeallocations()
+                    + ", sharedHeapContentionFallbacks: " + sharedHeapContentionFallbacks()
+                    + ", chunkAllocationOoms: " + chunkAllocationOoms();
         }
     }
 }

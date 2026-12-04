@@ -10,6 +10,7 @@ import io.micrometer.core.instrument.Tag;
 import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.binder.BaseUnits;
 import io.micrometer.core.instrument.binder.MeterBinder;
+import io.netty.util.internal.UnstableApi;
 
 import java.util.Objects;
 import java.util.function.ToDoubleFunction;
@@ -25,7 +26,11 @@ import java.util.function.ToDoubleFunction;
  * <p>
  * The counters only grow while the allocator lives. The values are read one by one when the registry is scraped:
  * they are not a consistent snapshot of the allocator.
+ * <p>
+ * The names, tags and units of the meters may still change in a later release, which would break the dashboards
+ * and alerts that use them: check the release notes when upgrading.
  */
+@UnstableApi
 public final class MiByteBufAllocatorMetrics implements MeterBinder {
 
     private static final String PREFIX = "mimalloc.";
@@ -87,7 +92,8 @@ public final class MiByteBufAllocatorMetrics implements MeterBinder {
         gauge(registry, "segment.abandoned", m, MiMallocByteBufAllocatorMetric::numAbandonedSegments, tags,
                 null, "The segments of exited threads, waiting to be reclaimed");
         gauge(registry, "memory.huge", m, MiMallocByteBufAllocatorMetric::usedHugeMemory, tags,
-                BaseUnits.BYTES, "The memory of huge segments, each holding one buffer");
+                BaseUnits.BYTES, "The memory of huge segments, each holding one buffer," +
+                        " including buffers placed in a dedicated segment on shared-heap lock contention");
         gauge(registry, "local.heaps", m, MiMallocByteBufAllocatorMetric::numLocalHeaps, tags,
                 null, "The thread-local heaps not abandoned yet");
         gauge(registry, "shared.heaps", m, MiMallocByteBufAllocatorMetric::numSharedHeaps, tags,
@@ -107,7 +113,7 @@ public final class MiByteBufAllocatorMetrics implements MeterBinder {
         counter(registry, "segment.cache.returns", m, MiMallocByteBufAllocatorMetric::normalSegmentCacheReturns,
                 tags, "Empty segments put in the cache instead of deallocated");
         counter(registry, "segment.reclaims", m, MiMallocByteBufAllocatorMetric::normalSegmentReclaims,
-                tags, "Abandoned segments taken over by a heap");
+                tags, "Abandoned segments reclaimed by a heap (taken over, or freed/cached if empty)");
         counter(registry, "shared.heap.contention.fallbacks", m,
                 MiMallocByteBufAllocatorMetric::sharedHeapContentionFallbacks, tags,
                 "Allocations given a segment of their own, as no shared heap could be locked");
