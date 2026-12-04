@@ -15,6 +15,7 @@ import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
 
 import java.util.Locale;
+import java.util.Objects;
 
 import static io.github.neoionet.netty.mimalloc.MiMallocOption.AllocType;
 import static io.github.neoionet.netty.mimalloc.MiByteBufUtil.MiB;
@@ -233,7 +234,7 @@ public final class MiByteBufAllocator extends AbstractByteBufAllocator implement
         }
 
         public Builder pageSearchStrategy(PageSearchStrategy pageSearchStrategy) {
-            ObjectUtil.checkNotNull(pageSearchStrategy, "pageSearchStrategy");
+            Objects.requireNonNull(pageSearchStrategy, "pageSearchStrategy");
             this.pageSearchStrategy = pageSearchStrategy;
             return this;
         }
@@ -244,7 +245,7 @@ public final class MiByteBufAllocator extends AbstractByteBufAllocator implement
         }
 
         public Builder heapStrategy(HeapStrategy heapStrategy) {
-            ObjectUtil.checkNotNull(heapStrategy, "heapStrategy");
+            Objects.requireNonNull(heapStrategy, "heapStrategy");
             this.heapStrategy = heapStrategy;
             return this;
         }

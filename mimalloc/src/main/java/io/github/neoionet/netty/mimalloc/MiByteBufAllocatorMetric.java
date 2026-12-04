@@ -3,6 +3,8 @@ package io.github.neoionet.netty.mimalloc;
 import io.netty.buffer.ByteBufAllocatorMetric;
 import io.netty.util.internal.ObjectUtil;
 
+import java.util.Objects;
+
 public final class MiByteBufAllocatorMetric implements ByteBufAllocatorMetric {
 
     private final MiMallocByteBufAllocatorMetric directMetric;
@@ -36,7 +38,7 @@ public final class MiByteBufAllocatorMetric implements ByteBufAllocatorMetric {
         private final MiMallocByteBufAllocator allocator;
 
         MiMallocByteBufAllocatorMetric(MiMallocByteBufAllocator allocator) {
-            ObjectUtil.checkNotNull(allocator, "allocator");
+            Objects.requireNonNull(allocator, "allocator");
             this.allocator = allocator;
         }
 
