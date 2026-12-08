@@ -4,18 +4,18 @@ import io.netty.buffer.AbstractByteBuf;
 import io.netty.buffer.AbstractByteBufAllocator;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
-import io.netty.buffer.ByteBufAllocatorMetric;
 import io.netty.buffer.ByteBufAllocatorMetricProvider;
+import io.netty.buffer.ByteBufAllocatorMetric;
 import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.buffer.UnpooledDirectByteBuf;
 import io.netty.buffer.UnpooledHeapByteBuf;
-import io.netty.util.internal.ObjectUtil;
 import io.netty.util.internal.PlatformDependent;
 import io.netty.util.internal.UnstableApi;
 import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
 
 import java.util.Locale;
+import java.util.Objects;
 
 import static io.github.neoionet.netty.mimalloc.MiMallocOption.AllocType;
 import static io.github.neoionet.netty.mimalloc.MiByteBufUtil.MiB;
@@ -48,6 +48,7 @@ public final class MiByteBufAllocator extends AbstractByteBufAllocator
 
     private final MiMallocByteBufAllocator direct;
     private final MiMallocByteBufAllocator heap;
+    private final MiByteBufAllocatorMetric metric;
 
     /**
      * Creates a new instance of {@code MiByteBufAllocator} with the default settings.
@@ -65,8 +66,9 @@ public final class MiByteBufAllocator extends AbstractByteBufAllocator
 
     private MiByteBufAllocator(boolean preferDirect, Builder builder) {
         super(preferDirect);
-        direct = new MiMallocByteBufAllocator(new DirectChunkAllocator(this), builder, AllocType.DIRECT);
-        heap = new MiMallocByteBufAllocator(new HeapChunkAllocator(this), builder, AllocType.HEAP);
+        this.direct = new MiMallocByteBufAllocator(new DirectChunkAllocator(this), builder, AllocType.DIRECT);
+        this.heap = new MiMallocByteBufAllocator(new HeapChunkAllocator(this), builder, AllocType.HEAP);
+        this.metric = new MiByteBufAllocatorMetric(direct, heap);
     }
 
     @Override
@@ -85,18 +87,22 @@ public final class MiByteBufAllocator extends AbstractByteBufAllocator
     }
 
     @Override
-    public long usedHeapMemory() {
-        return heap.usedMemory();
+    public MiByteBufAllocatorMetric metric() {
+        return metric;
     }
 
+    /** @deprecated use {@code metric().usedDirectMemory()} */
+    @Deprecated
     @Override
     public long usedDirectMemory() {
-        return direct.usedMemory();
+        return metric().usedDirectMemory();
     }
 
+    /** @deprecated use {@code metric().usedHeapMemory()} */
+    @Deprecated
     @Override
-    public ByteBufAllocatorMetric metric() {
-        return this;
+    public long usedHeapMemory() {
+        return metric().usedHeapMemory();
     }
 
     private static boolean defaultPreferDirect() {
@@ -243,7 +249,7 @@ public final class MiByteBufAllocator extends AbstractByteBufAllocator
         }
 
         public Builder pageSearchStrategy(PageSearchStrategy pageSearchStrategy) {
-            ObjectUtil.checkNotNull(pageSearchStrategy, "pageSearchStrategy");
+            Objects.requireNonNull(pageSearchStrategy, "pageSearchStrategy");
             this.pageSearchStrategy = pageSearchStrategy;
             return this;
         }
@@ -254,7 +260,7 @@ public final class MiByteBufAllocator extends AbstractByteBufAllocator
         }
 
         public Builder heapStrategy(HeapStrategy heapStrategy) {
-            ObjectUtil.checkNotNull(heapStrategy, "heapStrategy");
+            Objects.requireNonNull(heapStrategy, "heapStrategy");
             this.heapStrategy = heapStrategy;
             return this;
         }

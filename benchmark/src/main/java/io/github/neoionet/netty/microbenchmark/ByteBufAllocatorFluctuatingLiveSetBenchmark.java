@@ -224,7 +224,7 @@ public class ByteBufAllocatorFluctuatingLiveSetBenchmark {
     private long usedMemory() {
         if (allocator instanceof MiByteBufAllocator) {
             MiByteBufAllocator a = (MiByteBufAllocator) allocator;
-            return isDirect ? a.usedDirectMemory() : a.usedHeapMemory();
+            return isDirect ? a.metric().usedDirectMemory() : a.metric().usedHeapMemory();
         }
         if (allocator instanceof AdaptiveByteBufAllocator) {
             AdaptiveByteBufAllocator a = (AdaptiveByteBufAllocator) allocator;

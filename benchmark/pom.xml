@@ -52,6 +52,20 @@
             <artifactId>jfreechart</artifactId>
             <version>1.5.6</version>
         </dependency>
+        <dependency>
+            <groupId>io.github.neoionet</groupId>
+            <artifactId>mimalloc-micrometer</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+            <version>${micrometer.version}</version>
+        </dependency>
     </dependencies>
 
     <build>
