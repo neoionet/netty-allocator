@@ -1110,7 +1110,7 @@ final class MiMallocByteBufAllocator {
             return pageQueueFindFreeEx(pq, true);
         }
 
-        private Page pageQueueFindFreeEx(PageQueue pq, boolean firstTry) {
+        private Page pageQueueSearch(PageQueue pq) {
             int candidateCount = 0;
             int fullPageMoveCount = 0;
             Page pageCandidate = null;
@@ -1180,6 +1180,19 @@ final class MiMallocByteBufAllocator {
                         page = null; // Failed to extend.
                     }
                 }
+            }
+            return page;
+        }
+
+        private Page pageQueueFindFreeEx(PageQueue pq, boolean firstTry) {
+            Page page = pageQueueSearch(pq);
+            // Before taking a fresh page: blocks freed by other threads wait in the delayed list, and taking them may
+            // move full pages of this queue back (`freeDelayedBlock`, at the 2nd place), so search the queue again.
+            // Otherwise the heap carves a fresh page out of a free span while its full pages have free blocks, which
+            // spreads the live blocks over more pages (and segments) under cross-thread frees.
+            if (page == null && firstTry && threadDelayedFreeList.get() != null) {
+                heapDelayedFreePartial();
+                page = pageQueueSearch(pq);
             }
             if (page == null) {
                 page = pageFresh(pq);
