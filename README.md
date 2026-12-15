@@ -36,7 +36,7 @@ Add the following dependencies to your `pom.xml`:
         <dependency>
             <groupId>io.github.neoionet</groupId>
             <artifactId>mimalloc</artifactId>
-            <version>1.2.19.Final</version>
+            <version>1.2.20.Final</version>
         </dependency>
         <dependency>
             <groupId>io.netty</groupId>
