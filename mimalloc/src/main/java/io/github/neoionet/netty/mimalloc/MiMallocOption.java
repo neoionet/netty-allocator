@@ -82,9 +82,9 @@ public final class MiMallocOption {
         return calculateSegmentCacheSizeInBytes(Integer.parseInt(raw));
     }
 
-    static int calculateMaxHeapWrapsLength(int maxSharedHeapWrapsLength) {
-        ObjectUtil.checkPositive(maxSharedHeapWrapsLength, "maxSharedHeapWrapsLength");
-        return MathUtil.safeFindNextPositivePowerOfTwo(maxSharedHeapWrapsLength);
+    static int calculateMaxHeapWrapsLength(int maxSharedHeaps) {
+        ObjectUtil.checkPositive(maxSharedHeaps, "maxSharedHeaps");
+        return MathUtil.safeFindNextPositivePowerOfTwo(maxSharedHeaps);
     }
 
     private static int parseMaxHeapWrapsLength(String raw) {
@@ -110,9 +110,8 @@ public final class MiMallocOption {
     }
 
     static int getDefaultMaxSharedHeapWrapsLength() {
-        // Use `NettyRuntime.availableProcessors() * 4` as the default max shared heaps length,
-        // which exceed the common thread pool size (cores * 2), to leave reasonable capacity to expand.
-        int maxLength = NettyRuntime.availableProcessors() * 4;
+        // Use `NettyRuntime.availableProcessors() * 2` as the default max shared heaps length.
+        int maxLength = NettyRuntime.availableProcessors() * 2;
         String value = SystemPropertyUtil.get(MAX_SHARED_HEAP_WRAPS_LENGTH_PROP_KEY, String.valueOf(maxLength)).trim();
         return withPropertyContext(MAX_SHARED_HEAP_WRAPS_LENGTH_PROP_KEY, value, () -> parseMaxHeapWrapsLength(value));
     }

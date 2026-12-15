@@ -127,7 +127,6 @@ final class MiMallocByteBufAllocator {
     private final int sliceCountParam;
     private final int largeBlockSizeMaxParam;
     private final PageSearchStrategy pageSearchStrategyParam;
-    private final int maxSharedHeapWrapsLengthParam;
     private final HeapStrategy heapStrategyParam;
     private final int maxCacheSegmentsCountParam;
     private final boolean heapIdleTrimParam;
@@ -153,14 +152,19 @@ final class MiMallocByteBufAllocator {
     private final AtomicLong chunkAllocationOomCount = new AtomicLong();
 
     private final SharedHeapWrap[] sharedHeapWraps;
+    // Gives out the shared heap a thread tries first, in turn, the first time the thread allocates from a shared heap
+    // of this allocator: up to `sharedHeapWraps.length` threads then each have a heap of their own, whatever their ids.
+    // Overflows to negative value is harmless, as only its low bits are used
+    // (`& mask`, a power of two minus one), which go on in turn across the overflow.
+    private final AtomicInteger nextSharedHeapIndex = new AtomicInteger();
+    // Per allocator, not static: each allocator has its own shared heaps.
+    private final ThreadLocal<Integer> sharedHeapIndex;
 
     private final AtomicBoolean sharedHeapsTrimTaskTriggered = new AtomicBoolean();
 
     // The number references the default value of `glibc.pthread.mutex_spin_count`, see:
     // https://sourceware.org/glibc/manual/latest/html_mono/libc.html
     private static final int MAX_SHARED_HEAP_LOCK_SPIN_COUNT = 100;
-
-    private final AtomicInteger heapsScanLength;
 
     // `Thread.threadId()` is documented to always return a positive value,
     // so -1L is safe to use as a sentinel for "no owner".
@@ -293,7 +297,7 @@ final class MiMallocByteBufAllocator {
         // segmentSizeInBytesParam / 2
         this.largeBlockSizeMaxParam = segmentSizeInBytesParam >> 1;
         this.pageSearchStrategyParam = builder.pageSearchStrategy;
-        this.maxSharedHeapWrapsLengthParam = builder.maxSharedHeapWrapsLength;
+        int maxSharedHeapWrapsLengthParam = builder.maxSharedHeapWrapsLength;
         this.heapStrategyParam = builder.heapStrategy;
         this.abandonedSegmentDeque = new ConcurrentLinkedDeque<>();
         this.reservedNormalSegmentDeque = new ConcurrentLinkedDeque<>();
@@ -318,14 +322,15 @@ final class MiMallocByteBufAllocator {
                 }
             }
         };
-        this.sharedHeapWraps = new SharedHeapWrap[maxSharedHeapWrapsLengthParam];
+        this.sharedHeapWraps = new SharedHeapWrap[builder.maxSharedHeapWrapsLength];
+        this.sharedHeapIndex = ThreadLocal.withInitial(
+                () -> nextSharedHeapIndex.getAndIncrement() & (sharedHeapWraps.length - 1));
         for (int i = 0; i < sharedHeapWraps.length; i++) {
             sharedHeapWraps[i] = new SharedHeapWrap();
         }
         // Init the first heap.
         sharedHeapWraps[0].heap = new LocalHeap(this, sharedHeapWraps[0]);
         sharedHeapsCount.incrementAndGet();
-        this.heapsScanLength = new AtomicInteger(1);
         if (logger.isDebugEnabled()) {
             logger.debug("allocType: " + allocType + ", effective segmentSizeInMiB: {}, instance: {}",
                     segmentSizeInBytesParam / MiB, this);
@@ -413,7 +418,7 @@ final class MiMallocByteBufAllocator {
         // field here, between the paddings of the wrap, rather than a lock object of its own:
         // it is written at every allocation and free on the heap,
         // and a separate lock object (it was a StampedLock) is placed anywhere by the GC, for example right after the
-        // allocator or `heapsScanLength`, which every thread reads at every allocation; all the threads were then
+        // allocator, which every thread reads at every allocation; all the threads were then
         // slowed by the cache line moving between the cores.
         volatile int lockState;
         // How many threads wait in `lock()`. Read by every `unlock()`: it shares the cache line of `lockState`,
@@ -2634,8 +2639,7 @@ final class MiMallocByteBufAllocator {
     }
 
     private void trimSharedHeaps() {
-        int currentScanLength = this.heapsScanLength.get();
-        for (int i = currentScanLength - 1; i >= 0; i--) {
+        for (int i = this.sharedHeapWraps.length - 1; i >= 0; i--) {
             SharedHeapWrap heapWrap = this.sharedHeapWraps[i];
             if (heapWrap.heap == null) {
                 continue;
@@ -3059,33 +3063,23 @@ final class MiMallocByteBufAllocator {
         int goodAllocSize = 0;
         if (size <= MEDIUM_BLOCK_SIZE_MAX ||
                 (goodAllocSize = getGoodOsAllocSize(size)) <= largeBlockSizeMaxParam) { // If not huge.
-            long threadId = Thread.currentThread().getId();
-            int currentHeapsScanLength;
-            int expansions = 0;
-            boolean ableExpansion;
-            do {
-                currentHeapsScanLength = this.heapsScanLength.get();
-                int mask = currentHeapsScanLength - 1;
-                int index = (int) (threadId & mask);
-                SharedHeapWrap sharedHeapWrap;
-                ableExpansion = currentHeapsScanLength < maxSharedHeapWrapsLengthParam;
-                int attempts = ableExpansion ? Math.min(currentHeapsScanLength << 1, MAX_SHARED_HEAP_LOCK_SPIN_COUNT) :
-                        MAX_SHARED_HEAP_LOCK_SPIN_COUNT;
-                for (int i = 0; i < attempts; i++) {
-                    sharedHeapWrap = this.sharedHeapWraps[index + i & mask];
-                    if (sharedHeapWrap.tryLock()) {
-                        // Was able to allocate.
-                        try {
-                            return allocate(size, maxCapacity, byteBuf, isReAlloc, sharedHeapOf(sharedHeapWrap));
-                        } finally {
-                            sharedHeapWrap.unlock();
-                        }
-                    }
-                    if (!ableExpansion && (i & 3) == 3) {
-                        Thread.yield();
+            int mask = this.sharedHeapWraps.length - 1;
+            int index = sharedHeapIndex.get();
+            SharedHeapWrap sharedHeapWrap;
+            for (int i = 0; i < MAX_SHARED_HEAP_LOCK_SPIN_COUNT; i++) {
+                sharedHeapWrap = this.sharedHeapWraps[index + i & mask];
+                if (sharedHeapWrap.tryLock()) {
+                    // Was able to allocate.
+                    try {
+                        return allocate(size, maxCapacity, byteBuf, isReAlloc, sharedHeapOf(sharedHeapWrap));
+                    } finally {
+                        sharedHeapWrap.unlock();
                     }
                 }
-            } while (ableExpansion && ++expansions <= 3 && tryExpandHeapsScanLength(currentHeapsScanLength));
+                if ((i & 3) == 3) {
+                    Thread.yield();
+                }
+            }
             sharedHeapContentionFallbackCount.incrementAndGet();
         }
         assert this.sharedHeapWraps[0] != null && this.sharedHeapWraps[0].heap != null;
@@ -3102,15 +3096,6 @@ final class MiMallocByteBufAllocator {
             sharedHeapsCount.incrementAndGet();
         }
         return heap;
-    }
-
-    private boolean tryExpandHeapsScanLength(int currentHeapsScanLength) {
-        if (currentHeapsScanLength >= maxSharedHeapWrapsLengthParam) {
-            return false;
-        }
-        // If the CAS failed, means another thread has already expanded the `heapsScanLength`.
-        this.heapsScanLength.compareAndSet(currentHeapsScanLength, currentHeapsScanLength << 1);
-        return true;
     }
 
     private static int popFromFreeList(Page page) {

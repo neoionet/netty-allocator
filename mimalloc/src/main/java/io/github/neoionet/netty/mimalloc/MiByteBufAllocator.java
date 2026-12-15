@@ -254,8 +254,25 @@ public final class MiByteBufAllocator extends AbstractByteBufAllocator
             return this;
         }
 
-        public Builder maxSharedHeaps(int maxSharedHeapWrapsLength) {
-            this.maxSharedHeapWrapsLength = calculateMaxHeapWrapsLength(maxSharedHeapWrapsLength);
+        /**
+         * Sets the number of shared heaps, used by threads that are not
+         * {@link io.netty.util.concurrent.FastThreadLocalThread}s (see {@link MiMallocOption.HeapStrategy}):
+         * rounded up to a power of two (default: twice the number of available processors, rounded up to a power
+         * of two).
+         * <p>
+         * Each thread is given a heap in turn the first time it allocates, so that up to this many threads each have
+         * a heap of their own; when its heap is busy, a thread allocates from the next free one.
+         * A heap is created when first used. More heaps lower the lock contention between threads,
+         * but every heap in use keeps at least one segment. Raise it when many threads allocate at the same time and
+         * {@code sharedHeapContentionFallbacks} grows.
+         * <p>
+         * The default can be set with {@code -Dio.github.neoionet.allocator.mimalloc.maxSharedHeaps}.
+         *
+         * @param maxSharedHeaps the number of shared heaps, rounded up to a power of two
+         * @return this builder
+         */
+        public Builder maxSharedHeaps(int maxSharedHeaps) {
+            this.maxSharedHeapWrapsLength = calculateMaxHeapWrapsLength(maxSharedHeaps);
             return this;
         }
 
