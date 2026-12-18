@@ -109,9 +109,9 @@ b.group(group)
 ### 1. Global level configuration:
 *   **`-Dio.github.neoionet.allocator.mimalloc.heap.strategy`**
     *   **Allowed Values(case-insensitive):** `auto`, `tl`, `shared`
-    *   **Description:** Determines the heap strategy. 
-    * * `auto`: **EventLoop threads use thread-local heaps, non-EventLoop threads use shared heaps**.
-    * * `tl`: **Force all threads to use thread-local heaps. NOTE: If you forcefully use `tl` for non-EventLoop threads, their heaps will not be cleaned up automatically when the threads exit, and will not be trimmed while idle either (there is no EventLoop to run the idle trim on): their cached memory is only released by later allocations on the same thread**.
+    *   **Description:** Determines the heap strategy.
+    * * `auto`: **With `heap.idle.trim` enabled (the default), only EventLoop threads use thread-local heaps, as only an EventLoop can trim its heap while idle. Every other thread, including a `FastThreadLocalThread` of a plain thread pool, uses the shared heaps, which the `mi-shared-heaps-trim` thread trims while idle. With `heap.idle.trim` disabled, every thread that cleans up its `FastThreadLocal`s (e.g. a thread created by Netty's `DefaultThreadFactory`) uses a thread-local heap, EventLoop or not, and the other threads use the shared heaps.** The choice is made once per thread, at its first allocation from the allocator.
+    * * `tl`: **Force all threads to use thread-local heaps. NOTE: only EventLoop threads trim their heaps while idle; on any other thread, the cached memory is only released by later allocations on the same thread. A thread that cleans up its `FastThreadLocal`s gives its heap back when it exits; the heap of any other thread is kept until the allocator is garbage collected.**
     * * `shared`: **Force all threads to use shared heaps**.
     *   **Default value:** `auto`
 
@@ -143,6 +143,7 @@ b.group(group)
     * * shared heaps are trimmed by a single JVM-wide daemon thread, `mi-shared-heaps-trim`, which is only started once the allocator allocates its first segment, skips the heaps that are busy, and exits about a minute after no allocator is left.
     * * the shared segment cache is trimmed by whichever comes first: an EventLoop's trim task, the daemon thread, or an allocation (a few segments at a time); one pass per interval for the whole allocator. The daemon thread makes sure it is trimmed even when no EventLoop is idle and nothing allocates.
     * * When disabled, no task or thread is started: the memory a heap caches is only released by later allocations of that heap; the shared segment cache by later allocations of any heap, a few segments at a time. A heap whose thread exits then frees its empty segments rather than caching them.
+    * * thread-local heaps of EventLoop threads are trimmed by a task on their own EventLoop, which stops once the heap has nothing more to release, so the EventLoop can still suspend. Under the `auto` heap strategy, this is why only EventLoop threads get thread-local heaps while this option is enabled.
     *   **Default value:** `true`
 
 ### 2. Instance level configuration, which can override the global configuration:

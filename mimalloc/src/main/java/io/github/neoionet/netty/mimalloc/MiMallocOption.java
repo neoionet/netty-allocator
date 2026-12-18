@@ -164,20 +164,37 @@ public final class MiMallocOption {
 
     public enum HeapStrategy {
         /**
-         * Default: threads that clean up their FastThreadLocals when they exit (FastThreadLocalThreads, such as
-         * the event loop threads) use thread-local heaps; other threads use shared heaps.
+         * The default. With the idle trim on, a thread gets a thread-local heap only if it is a Netty event loop
+         * (it runs in an {@code EventExecutor}, see {@code ThreadExecutorMap}) and cleans up its
+         * {@code FastThreadLocal}s, as only such a thread can run the idle trim ticks that collect its heap and
+         * decay the free segments while it is idle. Every other thread, including a {@code FastThreadLocalThread}
+         * of a plain thread pool, allocates from the shared heaps, which {@code mi-shared-heaps-trim} trims.
+         * <p>
+         * With the idle trim off, nothing is trimmed while idle anyway, so every thread that cleans up its
+         * {@code FastThreadLocal}s gets a thread-local heap, event loop or not, and the other threads use the
+         * shared heaps.
+         * <p>
+         * The choice is made once per thread, at its first allocation from this allocator. An event loop sets up
+         * its executor before it runs any task, so it always gets a thread-local heap; a thread that allocates
+         * before an event loop takes it over keeps using the shared heaps. Use {@link #TL} to give every
+         * {@code FastThreadLocalThread} a thread-local heap whatever the idle trim, at the cost of keeping the
+         * memory of an idle thread that is not an event loop.
          */
         AUTO,
         /**
-         * Force all threads to use thread-local heaps.
-         * Note: the heaps of threads that do not clean up their FastThreadLocals when they exit (threads other than
-         *       FastThreadLocalThreads) are not cleaned up automatically when the threads exit; and the heaps of
-         *       non-EventLoop threads are not trimmed while idle either (there is no EventLoop to run the idle
-         *       trim on): their cached memory is only released by later allocations on the same thread.
+         * Every thread allocates from a thread-local heap of its own, whatever kind of thread it is.
+         * <p>
+         * Only a Netty event loop can run the idle trim ticks of its heap (see {@link #AUTO}). On any other
+         * thread, the heap is collected only by the thread's own allocations, so the memory it holds after a
+         * burst stays with it while the thread is alive but idle. A {@code FastThreadLocalThread} that cleans
+         * up its {@code FastThreadLocal}s abandons its heap when it ends, and the empty segments then go to the
+         * shared segment cache; another thread keeps its heap until the allocator is collected.
          */
         TL,
         /**
-         * Force all threads to use shared heaps.
+         * Every thread allocates from the shared heaps, which threads take in turn and lock for each allocation
+         * and each free. With the idle trim on, the {@code mi-shared-heaps-trim} thread trims them every
+         * interval, whatever the threads do.
          */
         SHARED
     }
