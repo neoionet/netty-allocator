@@ -139,11 +139,10 @@ b.group(group)
 * **`-Dio.github.neoionet.allocator.mimalloc.heap.idle.trim`**
     *   **Allowed Values(case-insensitive):** `true`, `false` (any other value fails with an `IllegalArgumentException`)
     *   **Description:** Sets whether cached memory is released while the allocator is idle. When enabled, about every 10 seconds the memory an idle heap caches is trimmed, and up to half of the free segments that stayed in the shared segment cache for a whole interval are freed, the oldest first:
-    * * thread-local heaps of EventLoop threads are trimmed by a task on their own EventLoop, which stops once the heap has nothing more to release, so the EventLoop can still suspend.
+    * * thread-local heaps of EventLoop threads are trimmed by a task on their own EventLoop, which stops once the heap has nothing more to release, so the EventLoop can still suspend. Under the `auto` heap strategy, only EventLoop threads get thread-local heaps while this option is enabled.
     * * shared heaps are trimmed by a single JVM-wide daemon thread, `mi-shared-heaps-trim`, which is only started once the allocator allocates its first segment, skips the heaps that are busy, and exits about a minute after no allocator is left.
     * * the shared segment cache is trimmed by whichever comes first: an EventLoop's trim task, the daemon thread, or an allocation (a few segments at a time); one pass per interval for the whole allocator. The daemon thread makes sure it is trimmed even when no EventLoop is idle and nothing allocates.
     * * When disabled, no task or thread is started: the memory a heap caches is only released by later allocations of that heap; the shared segment cache by later allocations of any heap, a few segments at a time. A heap whose thread exits then frees its empty segments rather than caching them.
-    * * thread-local heaps of EventLoop threads are trimmed by a task on their own EventLoop, which stops once the heap has nothing more to release, so the EventLoop can still suspend. Under the `auto` heap strategy, this is why only EventLoop threads get thread-local heaps while this option is enabled.
     *   **Default value:** `true`
 
 ### 2. Instance level configuration, which can override the global configuration:
