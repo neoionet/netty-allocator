@@ -55,6 +55,8 @@ import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.Segment
 import static io.github.neoionet.netty.mimalloc.MiByteBufUtil.KiB;
 import static io.github.neoionet.netty.mimalloc.MiByteBufUtil.MiB;
 import static io.github.neoionet.netty.mimalloc.MiMallocOption.AllocType;
+import static io.github.neoionet.netty.mimalloc.MiMallocOption.HeapStrategy.AUTO;
+import static io.github.neoionet.netty.mimalloc.MiMallocOption.HeapStrategy.SHARED;
 import static io.github.neoionet.netty.mimalloc.MiMallocOption.PageSearchStrategy.BEST;
 import static io.github.neoionet.netty.mimalloc.MiMallocOption.PageSearchStrategy;
 import static io.github.neoionet.netty.mimalloc.MiMallocOption.HeapStrategy;
@@ -304,6 +306,15 @@ final class MiMallocByteBufAllocator {
         this.THREAD_LOCAL_HEAP = new FastThreadLocal<LocalHeap>() {
             @Override
             protected LocalHeap initialValue() {
+                // AUTO: with the idle trim on, only an event loop gets a thread-local heap,
+                // as only it can run the idle trim ticks; other threads use the shared heaps,
+                // which `mi-shared-heaps-trim` trims. With the idle trim off, nothing is trimmed while idle anyway,
+                // so every thread that cleans up its FastThreadLocals gets one.
+                // Decided once per thread.
+                if ((heapIdleTrimParam && heapStrategyParam == AUTO && ThreadExecutorMap.currentExecutor() == null) ||
+                        heapStrategyParam == SHARED) {
+                    return null;
+                }
                 LocalHeap heap = new LocalHeap(MiMallocByteBufAllocator.this, null);
                 localHeapsCount.incrementAndGet();
                 heap.ensureIdleTick();
@@ -312,6 +323,9 @@ final class MiMallocByteBufAllocator {
 
             @Override
             protected void onRemoval(LocalHeap heap) {
+                if (heap == null) {
+                    return;
+                }
                 // No tick for a heap being abandoned: neither from this thread, nor woken by a freeing thread.
                 heap.unSupportLocalThreadTrim = true;
                 heap.trimExecutor = null;
@@ -3031,31 +3045,32 @@ final class MiMallocByteBufAllocator {
      * Allocate into the given buffer. Used by {@link MiByteBuf#capacity(int)}.
      */
     void reallocate(int size, int maxCapacity, MiByteBuf into) {
-        MiByteBuf result;
-        if (isThreadLocalAllocation()) {
-            result = allocate(size, maxCapacity, into, true, THREAD_LOCAL_HEAP.get());
-        } else {
-            result = allocateShared(size, maxCapacity, into, true);
-        }
-        assert result == into: "Re-allocation created separate buffer instance";
+        LocalHeap heap = getThreadLocalHeap();
+        MiByteBuf result = heap != null
+                ? allocate(size, maxCapacity, into, true, heap)
+                : allocateShared(size, maxCapacity, into, true);
+        assert result == into : "Re-allocation created separate buffer instance";
     }
 
     ByteBuf allocate(int size, int maxCapacity) {
-        if (isThreadLocalAllocation()) {
-            return allocate(size, maxCapacity, null, false, THREAD_LOCAL_HEAP.get());
-        }
-        return allocateShared(size, maxCapacity, null, false);
+        LocalHeap heap = getThreadLocalHeap();
+        return heap != null
+                ? allocate(size, maxCapacity, null, false, heap)
+                : allocateShared(size, maxCapacity, null, false);
     }
 
-    private boolean isThreadLocalAllocation() {
+    private LocalHeap getThreadLocalHeap() {
         switch (heapStrategyParam) {
             case TL:
-                return true;
+                LocalHeap heap = THREAD_LOCAL_HEAP.get();
+                assert heap != null;
+                return heap;
             case SHARED:
-                return false;
+                return null;
             case AUTO:
             default:
-                return FastThreadLocalThread.currentThreadWillCleanupFastThreadLocals();
+                return FastThreadLocalThread.currentThreadWillCleanupFastThreadLocals() ?
+                        THREAD_LOCAL_HEAP.get() : null;
         }
     }
 
