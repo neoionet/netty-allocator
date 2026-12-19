@@ -150,7 +150,6 @@ final class MiMallocByteBufAllocator {
     private final AtomicLong normalSegmentReclaimCount = new AtomicLong();
     private final AtomicLong hugeSegmentAllocCount = new AtomicLong();
     private final AtomicLong hugeSegmentDeallocCount = new AtomicLong();
-    private final AtomicLong sharedHeapContentionFallbackCount = new AtomicLong();
     private final AtomicLong chunkAllocationOomCount = new AtomicLong();
 
     private final SharedHeapWrap[] sharedHeapWraps;
@@ -163,10 +162,6 @@ final class MiMallocByteBufAllocator {
     private final ThreadLocal<Integer> sharedHeapIndex;
 
     private final AtomicBoolean sharedHeapsTrimTaskTriggered = new AtomicBoolean();
-
-    // The number references the default value of `glibc.pthread.mutex_spin_count`, see:
-    // https://sourceware.org/glibc/manual/latest/html_mono/libc.html
-    private static final int MAX_SHARED_HEAP_LOCK_SPIN_COUNT = 100;
 
     // `Thread.threadId()` is documented to always return a positive value,
     // so -1L is safe to use as a sentinel for "no owner".
@@ -517,6 +512,9 @@ final class MiMallocByteBufAllocator {
             for (int i = 0; i < LOCK_SPINS; i++) {
                 if (tryLock()) {
                     return;
+                }
+                if ((i & 3) == 3) {
+                    Thread.yield();
                 }
             }
             lockSlow();
@@ -2887,11 +2885,6 @@ final class MiMallocByteBufAllocator {
     }
 
     // counter
-    long sharedHeapContentionFallbacks() {
-        return sharedHeapContentionFallbackCount.get();
-    }
-
-    // counter
     long heapAbandons() {
         return heapAbandonCount.get();
     }
@@ -2916,7 +2909,7 @@ final class MiMallocByteBufAllocator {
         } else {
             SharedHeapWrap sharedHeapWrap;
             if (!page.isHuge && ownerHeap != null && (sharedHeapWrap = ownerHeap.sharedHeapWrap) != null
-                    && sharedHeapWrap.tryLock()) {
+                    && segment.ownerThreadId == Thread.currentThread().getId() && sharedHeapWrap.tryLock()) {
                 try {
                     // Successfully acquired the lock, use local free.
                     freeLocal(page, block, buf, ownerHeap);
@@ -3075,31 +3068,22 @@ final class MiMallocByteBufAllocator {
     }
 
     private MiByteBuf allocateShared(int size, int maxCapacity, MiByteBuf byteBuf, boolean isReAlloc) {
-        int goodAllocSize = 0;
+        int goodAllocSize;
         if (size <= MEDIUM_BLOCK_SIZE_MAX ||
                 (goodAllocSize = getGoodOsAllocSize(size)) <= largeBlockSizeMaxParam) { // If not huge.
-            int mask = this.sharedHeapWraps.length - 1;
-            int index = sharedHeapIndex.get();
-            SharedHeapWrap sharedHeapWrap;
-            for (int i = 0; i < MAX_SHARED_HEAP_LOCK_SPIN_COUNT; i++) {
-                sharedHeapWrap = this.sharedHeapWraps[index + i & mask];
-                if (sharedHeapWrap.tryLock()) {
-                    // Was able to allocate.
-                    try {
-                        return allocate(size, maxCapacity, byteBuf, isReAlloc, sharedHeapOf(sharedHeapWrap));
-                    } finally {
-                        sharedHeapWrap.unlock();
-                    }
-                }
-                if ((i & 3) == 3) {
-                    Thread.yield();
-                }
+            // Always the heap of this thread, waiting for it when it is busy (as PooledByteBufAllocator's arenas do):
+            // trying the other heaps instead spreads the blocks of a size class over many heaps.
+            SharedHeapWrap sharedHeapWrap = this.sharedHeapWraps[sharedHeapIndex.get()];
+            sharedHeapWrap.lock();
+            try {
+                return allocate(size, maxCapacity, byteBuf, isReAlloc, sharedHeapOf(sharedHeapWrap));
+            } finally {
+                sharedHeapWrap.unlock();
             }
-            sharedHeapContentionFallbackCount.incrementAndGet();
         }
         assert this.sharedHeapWraps[0] != null && this.sharedHeapWraps[0].heap != null;
         LocalHeap heap = this.sharedHeapWraps[0].heap;
-        goodAllocSize = goodAllocSize > 0 ? goodAllocSize : getGoodOsAllocSize(size);
+        // Huge allocation: `goodAllocSize` has been computed by the condition above.
         return allocateFallback(size, goodAllocSize, maxCapacity, byteBuf, heap, isReAlloc);
     }
 

@@ -124,11 +124,6 @@ public final class MiByteBufAllocatorMetric implements ByteBufAllocatorMetric {
         }
 
         // counter
-        public long sharedHeapContentionFallbacks() {
-            return allocator.sharedHeapContentionFallbacks();
-        }
-
-        // counter
         public long heapAbandons() {
             return allocator.heapAbandons();
         }
@@ -151,7 +146,6 @@ public final class MiByteBufAllocatorMetric implements ByteBufAllocatorMetric {
                     + ", normalSegmentDeallocations: " + normalSegmentDeallocations()
                     + ", hugeSegmentAllocations: " + hugeSegmentAllocations()
                     + ", hugeSegmentDeallocations: " + hugeSegmentDeallocations()
-                    + ", sharedHeapContentionFallbacks: " + sharedHeapContentionFallbacks()
                     + ", chunkAllocationOoms: " + chunkAllocationOoms();
         }
     }
