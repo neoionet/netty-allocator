@@ -114,9 +114,6 @@ public final class MiByteBufAllocatorMetrics implements MeterBinder {
                 tags, "Empty segments put in the cache instead of deallocated");
         counter(registry, "segment.reclaims", m, MiMallocByteBufAllocatorMetric::normalSegmentReclaims,
                 tags, "Abandoned segments reclaimed by a heap (taken over, or freed/cached if empty)");
-        counter(registry, "shared.heap.contention.fallbacks", m,
-                MiMallocByteBufAllocatorMetric::sharedHeapContentionFallbacks, tags,
-                "Allocations given a segment of their own, as no shared heap could be locked");
         counter(registry, "heap.abandons", m, MiMallocByteBufAllocatorMetric::heapAbandons,
                 tags, "Heaps abandoned");
         counter(registry, "chunk.allocation.ooms", m, MiMallocByteBufAllocatorMetric::chunkAllocationOoms,

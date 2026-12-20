@@ -30,18 +30,14 @@ import java.util.Arrays;
 import java.util.Locale;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.LockSupport;
-
 import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.CollectType.ABANDON;
 import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.CollectType.FORCE;
 import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.CollectType.NORMAL;
@@ -150,7 +146,6 @@ final class MiMallocByteBufAllocator {
     private final AtomicLong normalSegmentReclaimCount = new AtomicLong();
     private final AtomicLong hugeSegmentAllocCount = new AtomicLong();
     private final AtomicLong hugeSegmentDeallocCount = new AtomicLong();
-    private final AtomicLong sharedHeapContentionFallbackCount = new AtomicLong();
     private final AtomicLong chunkAllocationOomCount = new AtomicLong();
 
     private final SharedHeapWrap[] sharedHeapWraps;
@@ -163,10 +158,6 @@ final class MiMallocByteBufAllocator {
     private final ThreadLocal<Integer> sharedHeapIndex;
 
     private final AtomicBoolean sharedHeapsTrimTaskTriggered = new AtomicBoolean();
-
-    // The number references the default value of `glibc.pthread.mutex_spin_count`, see:
-    // https://sourceware.org/glibc/manual/latest/html_mono/libc.html
-    private static final int MAX_SHARED_HEAP_LOCK_SPIN_COUNT = 100;
 
     // `Thread.threadId()` is documented to always return a positive value,
     // so -1L is safe to use as a sentinel for "no owner".
@@ -428,64 +419,11 @@ final class MiMallocByteBufAllocator {
     }
 
     private abstract static class SharedHeapWrapValue extends SharedHeapWrapLhsPadding {
-        // The lock of the shared heap: `LOCK_FREE`, `LOCK_HELD` or `LOCK_HANDED_OFF`, see `SharedHeapWrap`. It is a
-        // field here, between the paddings of the wrap, rather than a lock object of its own:
-        // it is written at every allocation and free on the heap,
-        // and a separate lock object (it was a StampedLock) is placed anywhere by the GC, for example right after the
-        // allocator, which every thread reads at every allocation; all the threads were then
-        // slowed by the cache line moving between the cores.
-        volatile int lockState;
-        // How many threads wait in `lock()`. Read by every `unlock()`: it shares the cache line of `lockState`,
-        // which the unlocking thread holds anyway, and is only written when the lock is contended.
-        volatile int waiterCount;
-        // When `unlock()` last handed the lock off: written just before `lockState` is set to `LOCK_HANDED_OFF`,
-        // and only read by a waiter that saw it, so it is never read before its first write.
-        volatile long handoffNanos;
-        // A waiter that was handed the lock but did not take it within `LOCK_HANDOFF_TIMEOUT_NANOS`, so that another
-        // waiter took it: `unlockSlow()` does not hand it the lock again until it took the lock (its thread may not
-        // get to run), or null. Plain: only lock holders read and write it.
-        LockWaiter missedHandoff;
+        final PaddedStampedLock lock = new PaddedStampedLock();
         LocalHeap heap;
-        // The threads waiting in `lock()`, oldest first, and at its head possibly some that took the lock since, which
-        // `unlockSlow()` drops. The reference is final and never written again, so it does not move a cache line; the
-        // queue itself is only touched when the lock is contended.
-        final ConcurrentLinkedQueue<LockWaiter> waiters = new ConcurrentLinkedQueue<>();
-    }
-
-    private static final class LockWaiter {
-        // The waiting thread, or null once it took the lock, `unlockSlow()` then drops this waiter from the head of
-        // `waiters`. Cleared rather than the waiter removed from the queue, which would walk the queue while the lock
-        // is held, and so that a waiter left queued after contention does not keep its thread reachable.
-        Thread thread = Thread.currentThread();
-        final long sinceNanos = System.nanoTime();
     }
 
     private static final class SharedHeapWrap extends SharedHeapWrapValue {
-        private static final AtomicIntegerFieldUpdater<SharedHeapWrapValue> LOCK_STATE_UPDATER =
-                AtomicIntegerFieldUpdater.newUpdater(SharedHeapWrapValue.class, "lockState");
-        private static final AtomicIntegerFieldUpdater<SharedHeapWrapValue> WAITER_COUNT_UPDATER =
-                AtomicIntegerFieldUpdater.newUpdater(SharedHeapWrapValue.class, "waiterCount");
-        // How many times `lock()` retries before it parks: the lock is only held for one allocation or free.
-        private static final int LOCK_SPINS = 100;
-        // How long the first waiter may wait before `unlock()` hands the lock to it rather than releasing it.
-        private static final long LOCK_HANDOFF_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
-        // How long a handed-off lock waits for the first waiter before any waiter may take it; that first waiter is
-        // then not handed the lock again until it took it (see `missedHandoff`). Well above the time a woken thread
-        // takes to run when there are more runnable threads than CPUs, so that it does not undo normal hand-offs.
-        private static final long LOCK_HANDOFF_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
-        // How long a waiter parks before it looks at the lock again. `unlock()` wakes the first waiter, but an
-        // `unlock()` that read `waiterCount` just before a thread started to wait does not: that thread then takes
-        // the lock after at most this long. Rare, as the window is a few instructions wide.
-        private static final long LOCK_PARK_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
-
-        // Nobody holds the lock: any thread may take it.
-        private static final int LOCK_FREE = 0;
-        // A thread holds the lock.
-        private static final int LOCK_HELD = 1;
-        // Free, but handed off to the first waiter: only it may take the lock, or any waiter once
-        // `LOCK_HANDOFF_TIMEOUT_NANOS` has passed since the hand-off.
-        private static final int LOCK_HANDED_OFF = 2;
-
         // Borrowed from JCTools.
         byte b000,b001,b002,b003,b004,b005,b006,b007;//  8b
         byte b010,b011,b012,b013,b014,b015,b016,b017;// 16b
@@ -503,121 +441,6 @@ final class MiMallocByteBufAllocator {
         byte b150,b151,b152,b153,b154,b155,b156,b157;//112b
         byte b160,b161,b162,b163,b164,b165,b166,b167;//120b
         byte b170,b171,b172,b173,b174,b175,b176,b177;//128b
-
-        // Acquires the lock if it is free, without waiting.
-        boolean tryLock() {
-            return lockState == LOCK_FREE && LOCK_STATE_UPDATER.compareAndSet(this, LOCK_FREE, LOCK_HELD);
-        }
-
-        // Acquires the lock: spins a little, as the lock is only held for one allocation or free, then parks until
-        // `unlock()` wakes it (or `LOCK_PARK_NANOS` passes).
-        // Parking gives the CPU to the holder, which matters when there are more runnable
-        // threads than CPUs: `Thread.yield()` does not, and could cost a whole scheduler round per attempt.
-        void lock() {
-            for (int i = 0; i < LOCK_SPINS; i++) {
-                if (tryLock()) {
-                    return;
-                }
-            }
-            lockSlow();
-        }
-
-        private void lockSlow() {
-            boolean interrupted = false;
-            final LockWaiter waiter = new LockWaiter();
-            // Queued before it is counted: an `unlock()` that sees the count finds this waiter in `waiters`.
-            waiters.offer(waiter);
-            // An atomic increment,
-            // so that the state is read below only after it:
-            // an `unlock()` that reads the count after this wakes the first waiter;
-            // an `unlock()` that read it just before may release the lock without waking anyone,
-            // and this thread then sees the release at its next look, after `LOCK_PARK_NANOS` at most.
-            WAITER_COUNT_UPDATER.incrementAndGet(this);
-            try {
-                for (;;) {
-                    int state = lockState;
-                    if (state == LOCK_FREE) {
-                        if (LOCK_STATE_UPDATER.compareAndSet(this, LOCK_FREE, LOCK_HELD)) {
-                            return;
-                        }
-                        continue;
-                    }
-                    // Handed off: only the first waiter may take it, unless it has not done so for
-                    // `LOCK_HANDOFF_TIMEOUT_NANOS`
-                    // (its thread may not get to run, for example a pinned virtual thread).
-                    if (state == LOCK_HANDED_OFF) {
-                        final boolean isFirst = waiters.peek() == waiter;
-                        if ((isFirst || System.nanoTime() - handoffNanos > LOCK_HANDOFF_TIMEOUT_NANOS)
-                                && LOCK_STATE_UPDATER.compareAndSet(this, LOCK_HANDED_OFF, LOCK_HELD)) {
-                            if (!isFirst) {
-                                // The first waiter did not take the lock handed to it: do not hand it the lock
-                                // again until it took it, or every hand-off to it would hold the lock up for
-                                // `LOCK_HANDOFF_TIMEOUT_NANOS`. It is still first: only a holder drops waiters,
-                                // and it cannot have taken the lock.
-                                missedHandoff = waiters.peek();
-                            }
-                            return;
-                        }
-                    }
-                    // The lock is held, or handed off to another waiter:
-                    // wait until `unlock()` wakes this thread, or until `LOCK_PARK_NANOS` passes.
-                    LockSupport.parkNanos(this, LOCK_PARK_NANOS);
-                    // `parkNanos` returns at once while the interrupt flag is set:
-                    // clear it here, and restore it in `finally`.
-                    if (Thread.interrupted()) {
-                        interrupted = true;
-                    }
-                }
-            } finally {
-                WAITER_COUNT_UPDATER.decrementAndGet(this);
-                Thread thread = waiter.thread;
-                assert thread != null;
-                waiter.thread = null;
-                if (interrupted) {
-                    thread.interrupt();
-                }
-            }
-        }
-
-        void unlock() {
-            if (waiterCount == 0) {
-                // Uncontended: a release store, the writes made under the lock are visible to the next thread that
-                // acquires it. A thread that starts to wait right now, after the count was read, is not woken, and
-                // looks at the lock again after `LOCK_PARK_NANOS`.
-                LOCK_STATE_UPDATER.lazySet(this, LOCK_FREE);
-                return;
-            }
-            unlockSlow();
-        }
-
-        private void unlockSlow() {
-            LockWaiter first;
-            while ((first = waiters.peek()) != null && first.thread == null) {
-                waiters.poll();
-            }
-            LockWaiter missed = missedHandoff;
-            if (missed != null && missed.thread == null) {
-                // It took the lock since: it may be handed the lock again.
-                missedHandoff = missed = null;
-            }
-            long now;
-            if (first != null && first != missed
-                    && (now = System.nanoTime()) - first.sinceNanos > LOCK_HANDOFF_NANOS) {
-                // The first waiter has waited too long:
-                // hand the lock to it, so that spinning threads cannot keep taking it first (eventual fairness).
-                // `handoffNanos` is written before `lockState`: a waiter that sees `LOCK_HANDED_OFF` also sees it.
-                handoffNanos = now;
-                lockState = LOCK_HANDED_OFF;
-                LockSupport.unpark(first.thread);
-                return;
-            }
-            // Release it and wake the first waiter; a spinning thread may still take it first. Also when the first
-            // waiter missed a hand-off: then any waiter may take the lock, while that one's thread does not run.
-            lockState = LOCK_FREE;
-            if (first != null) {
-                LockSupport.unpark(first.thread);
-            }
-        }
     }
 
     private void freeAllAbandonedSegments() {
@@ -656,14 +479,14 @@ final class MiMallocByteBufAllocator {
     private void abandonAllSharedSegments() {
         LocalHeap heap;
         for (SharedHeapWrap sharedHeapWrap : this.sharedHeapWraps) {
-            sharedHeapWrap.lock();
+            final long stamp = sharedHeapWrap.lock.writeLock();
             try {
                 heap = sharedHeapWrap.heap;
                 if (heap != null) {
                     heap.heapCollect(ABANDON);
                 }
             } finally {
-                sharedHeapWrap.unlock();
+                sharedHeapWrap.lock.unlockWrite(stamp);
             }
         }
     }
@@ -2658,7 +2481,8 @@ final class MiMallocByteBufAllocator {
             if (heapWrap.heap == null) {
                 continue;
             }
-            if (heapWrap.tryLock()) {
+            final long stamp;
+            if ((stamp = heapWrap.lock.tryWriteLock()) != 0) {
                 try {
                     LocalHeap heap = heapWrap.heap;
                     if (heap != null) {
@@ -2669,7 +2493,7 @@ final class MiMallocByteBufAllocator {
                 } catch (Throwable t) {
                     logger.warn("Shared heap trim failed", t);
                 } finally {
-                    heapWrap.unlock();
+                    heapWrap.lock.unlockWrite(stamp);
                 }
             }
         }
@@ -2887,11 +2711,6 @@ final class MiMallocByteBufAllocator {
     }
 
     // counter
-    long sharedHeapContentionFallbacks() {
-        return sharedHeapContentionFallbackCount.get();
-    }
-
-    // counter
     long heapAbandons() {
         return heapAbandonCount.get();
     }
@@ -2915,13 +2734,15 @@ final class MiMallocByteBufAllocator {
             freeLocal(page, block, buf, ownerHeap);
         } else {
             SharedHeapWrap sharedHeapWrap;
+            final long stamp;
             if (!page.isHuge && ownerHeap != null && (sharedHeapWrap = ownerHeap.sharedHeapWrap) != null
-                    && sharedHeapWrap.tryLock()) {
+                    && segment.ownerThreadId == Thread.currentThread().getId()
+                    && (stamp = sharedHeapWrap.lock.tryWriteLock()) != 0) {
                 try {
                     // Successfully acquired the lock, use local free.
                     freeLocal(page, block, buf, ownerHeap);
                 } finally {
-                    sharedHeapWrap.unlock();
+                    sharedHeapWrap.lock.unlockWrite(stamp);
                 }
             } else {
                 // Use the generic multi-threaded-free path.
@@ -3075,31 +2896,22 @@ final class MiMallocByteBufAllocator {
     }
 
     private MiByteBuf allocateShared(int size, int maxCapacity, MiByteBuf byteBuf, boolean isReAlloc) {
-        int goodAllocSize = 0;
+        int goodAllocSize;
         if (size <= MEDIUM_BLOCK_SIZE_MAX ||
                 (goodAllocSize = getGoodOsAllocSize(size)) <= largeBlockSizeMaxParam) { // If not huge.
-            int mask = this.sharedHeapWraps.length - 1;
-            int index = sharedHeapIndex.get();
-            SharedHeapWrap sharedHeapWrap;
-            for (int i = 0; i < MAX_SHARED_HEAP_LOCK_SPIN_COUNT; i++) {
-                sharedHeapWrap = this.sharedHeapWraps[index + i & mask];
-                if (sharedHeapWrap.tryLock()) {
-                    // Was able to allocate.
-                    try {
-                        return allocate(size, maxCapacity, byteBuf, isReAlloc, sharedHeapOf(sharedHeapWrap));
-                    } finally {
-                        sharedHeapWrap.unlock();
-                    }
-                }
-                if ((i & 3) == 3) {
-                    Thread.yield();
-                }
+            // Always the heap of this thread, waiting for it when it is busy (as PooledByteBufAllocator's arenas do):
+            // trying the other heaps instead spreads the blocks of a size class over many heaps.
+            SharedHeapWrap sharedHeapWrap = this.sharedHeapWraps[sharedHeapIndex.get()];
+            final long stamp = sharedHeapWrap.lock.writeLock();
+            try {
+                return allocate(size, maxCapacity, byteBuf, isReAlloc, sharedHeapOf(sharedHeapWrap));
+            } finally {
+                sharedHeapWrap.lock.unlockWrite(stamp);
             }
-            sharedHeapContentionFallbackCount.incrementAndGet();
         }
         assert this.sharedHeapWraps[0] != null && this.sharedHeapWraps[0].heap != null;
         LocalHeap heap = this.sharedHeapWraps[0].heap;
-        goodAllocSize = goodAllocSize > 0 ? goodAllocSize : getGoodOsAllocSize(size);
+        // Huge allocation: `goodAllocSize` has been computed by the condition above.
         return allocateFallback(size, goodAllocSize, maxCapacity, byteBuf, heap, isReAlloc);
     }
 

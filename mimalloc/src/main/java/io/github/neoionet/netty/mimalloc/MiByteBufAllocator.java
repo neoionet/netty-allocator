@@ -255,8 +255,9 @@ public final class MiByteBufAllocator extends AbstractByteBufAllocator
         }
 
         /**
-         * Sets the number of shared heaps, used by threads that are not
-         * {@link io.netty.util.concurrent.FastThreadLocalThread}s (see {@link MiMallocOption.HeapStrategy}):
+         * Sets the number of shared heaps, used by the threads that do not get a thread-local heap
+         * (see {@link MiMallocOption.HeapStrategy}): rounded up to a power of two (default: twice the number of
+         * available processors, rounded up to a power of two).
          * rounded up to a power of two (default: twice the number of available processors, rounded up to a power
          * of two).
          * <p>

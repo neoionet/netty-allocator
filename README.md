@@ -134,7 +134,7 @@ b.group(group)
 
 * **`-Dio.github.neoionet.allocator.mimalloc.maxSharedHeaps`**
     *   **Description:** Sets the max shared heaps count (rounded up to a power of two).
-    *   **Default value:** `NettyRuntime.availableProcessors() * 4`
+    *   **Default value:** `NettyRuntime.availableProcessors() * 2`
 
 * **`-Dio.github.neoionet.allocator.mimalloc.heap.idle.trim`**
     *   **Allowed Values(case-insensitive):** `true`, `false` (any other value fails with an `IllegalArgumentException`)
