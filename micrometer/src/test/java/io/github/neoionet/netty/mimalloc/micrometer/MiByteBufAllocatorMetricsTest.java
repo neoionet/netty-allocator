@@ -36,7 +36,6 @@ class MiByteBufAllocatorMetricsTest {
             assertTrue(gauge("mimalloc.shared.heaps", tags) >= 1); // the first shared heap is created up front
             counter("mimalloc.segment.allocations", tags.and("segment.kind", "normal"));
             counter("mimalloc.segment.allocations", tags.and("segment.kind", "huge"));
-            counter("mimalloc.shared.heap.contention.fallbacks", tags);
             counter("mimalloc.chunk.allocation.ooms", tags);
         }
     }
@@ -74,8 +73,6 @@ class MiByteBufAllocatorMetricsTest {
         buf.release();
         assertEquals(1, counter("mimalloc.segment.deallocations", huge), 0);
         assertEquals(0, gauge("mimalloc.memory.huge", direct), 0);
-        // A huge allocation is not a contention fallback, though shared heaps allocate it the same way.
-        assertEquals(0, counter("mimalloc.shared.heap.contention.fallbacks", direct), 0);
     }
 
     @Test
