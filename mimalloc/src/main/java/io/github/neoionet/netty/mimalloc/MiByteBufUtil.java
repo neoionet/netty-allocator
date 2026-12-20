@@ -25,19 +25,27 @@ import io.netty.util.concurrent.FastThreadLocalThread;
 import io.netty.util.internal.PlatformDependent;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
 
 import static io.netty.util.internal.MathUtil.isOutOfBounds;
 import static io.netty.util.internal.ObjectUtil.checkNotNull;
 import static io.netty.util.internal.PlatformDependent.hasUnsafe;
 import static io.netty.util.internal.StringUtil.isSurrogate;
+import static java.lang.invoke.MethodType.methodType;
+
 import io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.MiByteBuf;
+import io.netty.util.internal.logging.InternalLogger;
+import io.netty.util.internal.logging.InternalLoggerFactory;
 
 /**
  * This is a modified portion of class `io.netty.buffer.ByteBufUtil`
  * from the <a href="https://github.com/netty/netty">netty</a> project.
  */
 final class MiByteBufUtil {
+
+    private static final InternalLogger logger = InternalLoggerFactory.getInstance(MiByteBufUtil.class);
 
     private static final int MAX_TL_ARRAY_LEN = 1024;
     private static final FastThreadLocal<byte[]> BYTE_ARRAYS = new FastThreadLocal<byte[]>() {
@@ -51,6 +59,8 @@ final class MiByteBufUtil {
 
     static final int KiB = 1024;
     static final int MiB = KiB * KiB;
+
+    static final MethodHandle ON_SPIN_WAIT_THREAD_METHOD_HANDLE = getOnSpinWaitThreadMethodHandle();
 
     static byte[] threadLocalTempArray(int minLength) {
         // Only make use of ThreadLocal if we use a FastThreadLocalThread to make the implementation
@@ -388,6 +398,38 @@ final class MiByteBufUtil {
             return new MiUnpooledUnsafeDirectByteBuf(alloc, initialCapacity, maxCapacity);
         }
         return new MiUnpooledDirectByteBuf(alloc, initialCapacity, maxCapacity);
+    }
+
+    private static MethodHandle getOnSpinWaitThreadMethodHandle() {
+        try {
+            MethodHandle methodHandle = MethodHandles.publicLookup().findStatic(Thread.class, "onSpinWait",
+                    methodType(void.class));
+            // Call once to make sure the invocation works.
+            methodHandle.invokeExact();
+            return methodHandle;
+        } catch (Throwable e) {
+            if (logger.isTraceEnabled()) {
+                logger.debug("Thread.onSpinWait() is not available: ", e);
+            } else {
+                logger.debug("Thread.onSpinWait() is not available: {}", e.getMessage());
+            }
+            return null;
+        }
+    }
+
+    static void onSpinWait() {
+        if (ON_SPIN_WAIT_THREAD_METHOD_HANDLE == null) {
+            PlatformDependent.throwException(new UnsupportedOperationException());
+        }
+        try {
+            ON_SPIN_WAIT_THREAD_METHOD_HANDLE.invokeExact();
+        } catch (Throwable t) {
+            // Should not happen.
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
+            throw new Error(t);
+        }
     }
 
     private MiByteBufUtil() { }

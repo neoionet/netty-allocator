@@ -7,6 +7,7 @@ import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.util.ByteProcessor;
 import io.netty.util.CharsetUtil;
+import io.netty.util.NettyRuntime;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.FastThreadLocal;
 import io.netty.util.concurrent.FastThreadLocalThread;
@@ -42,6 +43,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
+import static io.github.neoionet.netty.mimalloc.MiByteBufUtil.ON_SPIN_WAIT_THREAD_METHOD_HANDLE;
 import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.CollectType.ABANDON;
 import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.CollectType.FORCE;
 import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.CollectType.NORMAL;
@@ -461,7 +463,7 @@ final class MiMallocByteBufAllocator {
         private static final AtomicIntegerFieldUpdater<SharedHeapWrapValue> WAITER_COUNT_UPDATER =
                 AtomicIntegerFieldUpdater.newUpdater(SharedHeapWrapValue.class, "waiterCount");
         // How many times `lock()` retries before it parks: the lock is only held for one allocation or free.
-        private static final int LOCK_SPINS = 100;
+        private static final int LOCK_SPINS = NettyRuntime.availableProcessors() > 1 ? 100 : 0;
         // How long the first waiter may wait before `unlock()` hands the lock to it rather than releasing it.
         private static final long LOCK_HANDOFF_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
         // How long a handed-off lock waits for the first waiter before any waiter may take it; that first waiter is
@@ -504,17 +506,23 @@ final class MiMallocByteBufAllocator {
             return lockState == LOCK_FREE && LOCK_STATE_UPDATER.compareAndSet(this, LOCK_FREE, LOCK_HELD);
         }
 
-        // Acquires the lock: spins a little, as the lock is only held for one allocation or free, then parks until
-        // `unlock()` wakes it (or `LOCK_PARK_NANOS` passes).
-        // Parking gives the CPU to the holder, which matters when there are more runnable
-        // threads than CPUs: `Thread.yield()` does not, and could cost a whole scheduler round per attempt.
+        // Acquires the lock: retries a little, as the lock is only held for one allocation or free, then parks until
+        // `unlock()` wakes it (or `LOCK_PARK_NANOS` passes). Between the retries it waits with `Thread.onSpinWait()`,
+        // or, on Java 8 which has none, yields every 4th retry. No retries on a single CPU: the holder cannot run while
+        // this thread spins. Parking gives the CPU to the holder, which matters when there are more runnable threads
+        // than CPUs.
         void lock() {
+            if (tryLock()) {
+                return;
+            }
             for (int i = 0; i < LOCK_SPINS; i++) {
+                if (ON_SPIN_WAIT_THREAD_METHOD_HANDLE != null) {
+                    MiByteBufUtil.onSpinWait();
+                } else if ((i & 3) == 3) {
+                    Thread.yield();
+                }
                 if (tryLock()) {
                     return;
-                }
-                if ((i & 3) == 3) {
-                    Thread.yield();
                 }
             }
             lockSlow();
