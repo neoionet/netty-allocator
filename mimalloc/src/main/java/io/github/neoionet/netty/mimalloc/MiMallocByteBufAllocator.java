@@ -419,7 +419,7 @@ final class MiMallocByteBufAllocator {
     }
 
     private abstract static class SharedHeapWrapValue extends SharedHeapWrapLhsPadding {
-        final PaddedStampedLock lock = new PaddedStampedLock();
+        final MiPaddedStampedLock lock = new MiPaddedStampedLock();
         LocalHeap heap;
     }
 

@@ -2,7 +2,7 @@ package io.github.neoionet.netty.mimalloc;
 
 import java.util.concurrent.locks.StampedLock;
 
-final class PaddedStampedLock extends StampedLock {
+final class MiPaddedStampedLock extends StampedLock {
     // Borrowed from JCTools.
     byte b000,b001,b002,b003,b004,b005,b006,b007;//  8b
     byte b010,b011,b012,b013,b014,b015,b016,b017;// 16b
