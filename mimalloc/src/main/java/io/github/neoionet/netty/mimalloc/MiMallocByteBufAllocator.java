@@ -1519,8 +1519,9 @@ final class MiMallocByteBufAllocator {
             Segment segment = slice.segment;
             // For huge pages, just mark as free but don't add to the queues.
             if (segment.kind == SEGMENT_HUGE) {
-                // `segment.usedPages` can be 0 if the huge page block was freed while abandoned
-                // (reclaim will get here in that case).
+                // Only `segmentHugePageFree` gets here for a huge segment (huge segments are never offered to
+                // `abandonedSegmentDeque`, so never reclaimed): its single page is still counted, `segmentPageClear`
+                // decrements `usedPages` right after this call.
                 slice.blockSize = 0;  // Mark as free anyway.
                 // We should mark the last slice `blockSize = 0` now to maintain invariants,
                 // but we skip it because the segment is about to be freed.
