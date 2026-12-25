@@ -46,8 +46,6 @@ import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.Page.IN
 import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.Page.NEVER_DELAYED_FREE;
 import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.Page.NO_DELAYED_FREE;
 import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.Page.USE_DELAYED_FREE;
-import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.SegmentKind.SEGMENT_HUGE;
-import static io.github.neoionet.netty.mimalloc.MiMallocByteBufAllocator.SegmentKind.SEGMENT_NORMAL;
 import static io.github.neoionet.netty.mimalloc.MiByteBufUtil.KiB;
 import static io.github.neoionet.netty.mimalloc.MiByteBufUtil.MiB;
 import static io.github.neoionet.netty.mimalloc.MiMallocOption.AllocType;
@@ -104,6 +102,8 @@ final class MiMallocByteBufAllocator {
 
     private static final int[] EMPTY_CACHE = new int[0];
     private static final Page EMPTY_PAGE = new Page();
+    private final Page hugePage;
+
     // 4 KiB
     private static final int PAGE_MAX_EXTEND_SIZE = 4 * 1024;
 
@@ -294,6 +294,7 @@ final class MiMallocByteBufAllocator {
         this.heapStrategyParam = builder.heapStrategy;
         this.abandonedSegmentDeque = new ConcurrentLinkedDeque<>();
         this.reservedNormalSegmentDeque = new ConcurrentLinkedDeque<>();
+        this.hugePage = new Page(null, null, this, true);
         this.THREAD_LOCAL_HEAP = new FastThreadLocal<LocalHeap>() {
             @Override
             protected LocalHeap initialValue() {
@@ -900,40 +901,22 @@ final class MiMallocByteBufAllocator {
         }
 
         // Allocate a page.
-        private Page findPage(int size) {
-            // Large or Huge allocation.
-            if (size > MEDIUM_BLOCK_SIZE_MAX) {
-                return largeOrHugePageAlloc(size);
-            } else {
-                // Otherwise, find a page with free blocks in our size segregated queues.
+        private Page findPage(int size, int largeOrHugeBlockSize) {
+            if (size <= MEDIUM_BLOCK_SIZE_MAX) {
+                // Find a page with free blocks in our size segregated queues.
                 return findFreePage(size);
+            } else {
+                assert largeOrHugeBlockSize > 0;
+                // Large or huge page allocation.
+                return largeOrHugeBlockSize > allocator.largeBlockSizeMaxParam ?
+                        allocator.hugePage : largePageAlloc(largeOrHugeBlockSize);
             }
         }
 
-        private Page createHugePage(int size) {
-            // Allocate the segment.
-            AbstractByteBuf buf = allocator.newChunk(size, false, this);
-            allocator.usedHugeMemory.addAndGet(size);
-            allocator.hugeSegmentAllocCount.incrementAndGet();
-            assert buf != null;
-            // huge segment only needs 1 slice.
-            Segment segment = new Segment(allocator, size, 1, SEGMENT_HUGE, buf, this);
-            // Allocate a huge page which spans the entire segment.
-            Page page = segmentHugeSpanAllocate(segment, size);
-            // A fresh page was found, initialize it.
-            page.reservedBlocks = 1;
-            page.freeList = page.blockBase();
-            ((MiByteBufAdapter) buf)._setInt(page.freeList, -1);
-            page.capacityBlocks = 1;
-            return page;
-        }
-
-        // Large and huge page allocation.
-        // Huge pages contain just one block, and the segment contains just that page (as `SEGMENT_HUGE`).
-        private Page largeOrHugePageAlloc(int size) {
-            int blockSize = getGoodOsAllocSize(size);
-            boolean isHuge = blockSize > allocator.largeBlockSizeMaxParam;
-            PageQueue pq = isHuge ? null : pageQueue(blockSize);
+        // Large page allocation.
+        private Page largePageAlloc(int blockSize) {
+            assert blockSize > 0 && blockSize <= allocator.largeBlockSizeMaxParam;
+            PageQueue pq = pageQueue(blockSize);
             return pageFreshAlloc(pq, blockSize);
         }
 
@@ -1117,6 +1100,7 @@ final class MiMallocByteBufAllocator {
 
         // Allocate a fresh page from a segment
         private Page pageFreshAlloc(PageQueue pq, int blockSize) {
+            assert pq != null;
             Page page = segmentPageAlloc(blockSize);
             if (page == null) {
                 // This may be out-of-memory, or an abandoned page was reclaimed (and in our queue).
@@ -1124,10 +1108,7 @@ final class MiMallocByteBufAllocator {
             }
             // A fresh page was found, initialize it.
             pageInit(page, blockSize);
-            assert (pq == null && page.isHuge) || (pq != null && !page.isHuge);
-            if (!page.isHuge) {
-                pageQueuePush(pq, page);
-            }
+            pageQueuePush(pq, page);
             return page;
         }
 
@@ -1143,39 +1124,30 @@ final class MiMallocByteBufAllocator {
             assert page.cache == EMPTY_CACHE : page.cache.length;
             assert page.cacheTop == -1 : page.cacheTop;
             // Set fields.
-            if (page.isHuge) {
-                assert page.adjustment == 0 : page.adjustment;
-                assert page.startColor == 0 : page.startColor;
-                page.reservedBlocks = 1;
-                page.freeList = page.blockBase();
-                ((MiByteBufAdapter) page.delegate)._setInt(page.freeList, -1);
-                page.capacityBlocks = 1;
-            } else {
-                if (page.threadFreeList.get() != INIT_EMPTY_THREAD_FREELIST) {
-                    page.threadFreeList.set(INIT_EMPTY_THREAD_FREELIST);
-                }
-                page.blockSize = blockSize;
-                int pageSize = page.sliceCount * SEGMENT_SLICE_SIZE;
-                int blocks = pageSize / blockSize;
-                int cacheLines = startOffsetCacheLines(blockSize, pageSize, blocks);
-                page.startColor = cacheLines > 0 ? ThreadLocalRandom.current().nextInt(cacheLines + 1) << 6 : 0;
-                // Whatever the shift consumes is simply not available to blocks, so a shift reaching past
-                // the page tail costs blocks instead of overflowing the page.
-                page.reservedBlocks = (pageSize - page.startColor) / blockSize;
-                int[] cache = this.cachePool.pollFirst();
-                page.cache = cache != null ? cache : new int[FREE_LIST_CACHE_SIZE];
-                page.cacheTop = -1;
-                page.fastAllocQuota = FAST_ALLOC_QUOTA;
-                assert (page.startColor & 63) == 0 : page.startColor;
-                assert page.reservedBlocks > 0
-                        : "No block left after coloring: startColor=" + page.startColor
-                        + ", blockSize=" + blockSize + ", pageSize=" + pageSize;
-                assert page.startColor + page.reservedBlocks * blockSize <= pageSize
-                        : "Colored block area overflows the page: startColor=" + page.startColor
-                        + ", reservedBlocks=" + page.reservedBlocks + ", blockSize=" + blockSize
-                        + ", pageSize=" + pageSize;
-                pageExtendFree(page);
+            if (page.threadFreeList.get() != INIT_EMPTY_THREAD_FREELIST) {
+                page.threadFreeList.set(INIT_EMPTY_THREAD_FREELIST);
             }
+            page.blockSize = blockSize;
+            int pageSize = page.sliceCount * SEGMENT_SLICE_SIZE;
+            int blocks = pageSize / blockSize;
+            int cacheLines = startOffsetCacheLines(blockSize, pageSize, blocks);
+            page.startColor = cacheLines > 0 ? ThreadLocalRandom.current().nextInt(cacheLines + 1) << 6 : 0;
+            // Whatever the shift consumes is simply not available to blocks, so a shift reaching past
+            // the page tail costs blocks instead of overflowing the page.
+            page.reservedBlocks = (pageSize - page.startColor) / blockSize;
+            int[] cache = this.cachePool.pollFirst();
+            page.cache = cache != null ? cache : new int[FREE_LIST_CACHE_SIZE];
+            page.cacheTop = -1;
+            page.fastAllocQuota = FAST_ALLOC_QUOTA;
+            assert (page.startColor & 63) == 0 : page.startColor;
+            assert page.reservedBlocks > 0
+                    : "No block left after coloring: startColor=" + page.startColor
+                    + ", blockSize=" + blockSize + ", pageSize=" + pageSize;
+            assert page.startColor + page.reservedBlocks * blockSize <= pageSize
+                    : "Colored block area overflows the page: startColor=" + page.startColor
+                    + ", reservedBlocks=" + page.reservedBlocks + ", blockSize=" + blockSize
+                    + ", pageSize=" + pageSize;
+            pageExtendFree(page);
         }
 
         private static int startOffsetCacheLines(int blockSize, int pageSize, int blocks) {
@@ -1195,7 +1167,7 @@ final class MiMallocByteBufAllocator {
         }
 
         private Page segmentPageAlloc(int blockSize) {
-            Page page;
+            Page page = null;
             if (blockSize <= SMALL_BLOCK_SIZE_MAX) { // <= 8 KiB
                 page = segmentsPageAlloc(blockSize, blockSize);
             } else if (blockSize <= MEDIUM_BLOCK_SIZE_MAX) { // <= 128 KiB
@@ -1203,7 +1175,7 @@ final class MiMallocByteBufAllocator {
             } else if (blockSize <= allocator.largeBlockSizeMaxParam) { // <= largeBlockSizeMaxParam MiB
                 page = segmentsPageAlloc(blockSize, blockSize);
             } else {
-                page = segmentsHugePageAlloc(blockSize);
+                PlatformDependent.throwException(new IllegalStateException("Illegal block size: " + blockSize));
             }
             return page;
         }
@@ -1410,25 +1382,23 @@ final class MiMallocByteBufAllocator {
         }
 
         private void segmentFree(Segment segment) {
-            if (segment.kind != SEGMENT_HUGE) {
-                // Remove the free spans.
-                segmentClearFreeSpanFromQueue(segment);
-                // Expensive assertion: the spanQueues should not contain this segment anymore.
-                assert assertSegmentNotExistInSpanQueue(segment);
-                if (!freeSegmentsOnAbandon
-                        // Not atomic: concurrent frees may go over the limit by a few segments.
-                        && allocator.reservedNormalSegmentCount.get() < allocator.maxCacheSegmentsCountParam) {
-                    segment.freeAtNano = System.nanoTime();
-                    segment.ownerHeap = null;
-                    segment.ownerThreadId = NO_OWNER_THREAD_ID;
-                    allocator.reservedNormalSegmentDeque.offerFirst(segment);
-                    allocator.reservedNormalSegmentCount.incrementAndGet();
-                    allocator.normalSegmentCacheReturnCount.incrementAndGet();
-                    return;
-                }
+            // Remove the free spans.
+            segmentClearFreeSpanFromQueue(segment);
+            // Expensive assertion: the spanQueues should not contain this segment anymore.
+            assert assertSegmentNotExistInSpanQueue(segment);
+            if (!freeSegmentsOnAbandon
+                    // Not atomic: concurrent frees may go over the limit by a few segments.
+                    && allocator.reservedNormalSegmentCount.get() < allocator.maxCacheSegmentsCountParam) {
+                segment.freeAtNano = System.nanoTime();
+                segment.ownerHeap = null;
+                segment.ownerThreadId = NO_OWNER_THREAD_ID;
+                allocator.reservedNormalSegmentDeque.offerFirst(segment);
+                allocator.reservedNormalSegmentCount.incrementAndGet();
+                allocator.normalSegmentCacheReturnCount.incrementAndGet();
+            } else {
+                // Free it.
+                segment.deallocate();
             }
-            // Free it.
-            segment.deallocate();
         }
 
         // Only used for assertion.
@@ -1517,17 +1487,7 @@ final class MiMallocByteBufAllocator {
         // Note: can be called on abandoned segments, through `segmentCheckFree`->segmentPageClear`.
         private Span segmentSpanFreeCoalesce(Span slice) {
             Segment segment = slice.segment;
-            // For huge pages, just mark as free but don't add to the queues.
-            if (segment.kind == SEGMENT_HUGE) {
-                // Only `segmentHugePageFree` gets here for a huge segment (huge segments are never offered to
-                // `abandonedSegmentDeque`, so never reclaimed): its single page is still counted, `segmentPageClear`
-                // decrements `usedPages` right after this call.
-                slice.blockSize = 0;  // Mark as free anyway.
-                // We should mark the last slice `blockSize = 0` now to maintain invariants,
-                // but we skip it because the segment is about to be freed.
-                return slice;
-            }
-            // Otherwise, coalesce the span and add to the free span queues.
+            // Coalesce the span and add to the free span queues.
             boolean isAbandoned = isSegmentAbandoned(segment);
             int sliceCount = slice.sliceCount;
             Span next = segment.slices[slice.sliceIndex + slice.sliceCount];
@@ -1568,7 +1528,6 @@ final class MiMallocByteBufAllocator {
 
         private void segmentSpanRemoveFromQueue(Span slice) {
             assert slice.sliceCount > 0 && slice.sliceOffset == 0 && slice.blockSize == 0;
-            assert slice.segment.kind != SEGMENT_HUGE;
             SpanQueue sq = getSpanQueue(slice.sliceCount);
             spanQueueDelete(sq, slice);
         }
@@ -1599,8 +1558,7 @@ final class MiMallocByteBufAllocator {
                     return null; // Signal OOM
                 }
                 allocator.triggerSharedHeapsAndCacheSegmentsTrimIfNeeded();
-                segment = new Segment(allocator, segmentSizeInBytesParam, allocator.sliceCountParam, SEGMENT_NORMAL,
-                        chunk, this);
+                segment = new Segment(allocator, segmentSizeInBytesParam, allocator.sliceCountParam, chunk, this);
                 allocator.normalSegmentAllocCount.incrementAndGet();
             } else {
                 allocator.reservedNormalSegmentCount.decrementAndGet();
@@ -1614,20 +1572,13 @@ final class MiMallocByteBufAllocator {
             return segment;
         }
 
-        // Allocate a huge page, which also means allocate a huge segment.
-        private Page segmentsHugePageAlloc(int required) {
-            int segmentSize = alignUp(required, SEGMENT_SLICE_SIZE);
+        private AbstractByteBuf createHugeChunk(int size) {
             // Allocate the segment.
-            AbstractByteBuf buf = allocator.newChunk(segmentSize, true, this);
-            if (buf == null) {
-                return null; // Signal OOM
-            }
-            allocator.usedHugeMemory.addAndGet(segmentSize);
+            AbstractByteBuf chunk = allocator.newChunk(size, false, this);
+            allocator.usedHugeMemory.addAndGet(size);
             allocator.hugeSegmentAllocCount.incrementAndGet();
-            // huge segment only needs 1 slice.
-            Segment segment = new Segment(allocator, segmentSize, 1, SEGMENT_HUGE, buf, this);
-            // Allocate a huge page which spans the entire segment.
-            return segmentHugeSpanAllocate(segment, segmentSize);
+            assert chunk != null;
+            return chunk;
         }
 
         private Page segmentsPageFindAndAllocate(int sliceCount) {
@@ -1651,7 +1602,6 @@ final class MiMallocByteBufAllocator {
         }
 
         private Page segmentNormalSpanAllocate(Segment segment, int sliceIndex, int sliceCount) {
-            assert segment.kind == SEGMENT_NORMAL;
             assert sliceCount > 0;
             Span slice = segment.slices[sliceIndex];
             assert slice.blockSize == 1;
@@ -1666,22 +1616,6 @@ final class MiMallocByteBufAllocator {
             }
             // And initialize the page.
             segment.usedPages++;
-            slice.isHuge = false;
-            // Convert to Page.
-            return slice;
-        }
-
-        private Page segmentHugeSpanAllocate(Segment segment, int blockSize) {
-            assert segment.kind == SEGMENT_HUGE;
-            assert segment.slices.length == 1;
-            Span slice = segment.slices[0];
-            // Convert the slices to a page.
-            slice.sliceOffset = 0;
-            slice.sliceCount = 1;
-            slice.blockSize = blockSize;
-            // And initialize the page.
-            segment.usedPages++;
-            slice.isHuge = true;
             // Convert to Page.
             return slice;
         }
@@ -1699,7 +1633,6 @@ final class MiMallocByteBufAllocator {
         // Note: can be called on abandoned segments,
         // through `segmentCheckFree`->`segmentPageClear`->`segmentSpanFreeCoalesce`.
         private void segmentSpanFree(Segment segment, int sliceIndex, int sliceCount) {
-            assert segment.kind != SEGMENT_HUGE;
             SpanQueue sq = isSegmentAbandoned(segment) ? null : getSpanQueue(sliceCount);
             // Set the first and last slice (the intermediates can be undetermined).
             Span slice = segment.slices[sliceIndex];
@@ -1779,7 +1712,6 @@ final class MiMallocByteBufAllocator {
                 // No more used pages; remove it from the free list and free the segment.
                 segmentFree(segment);
             } else if (segment.usedPages == segment.abandonedPages) {
-                assert segment.kind != SEGMENT_HUGE;
                 // Only abandoned pages, remove it from the free list and abandon.
                 segmentAbandon(segment);
             }
@@ -2041,11 +1973,6 @@ final class MiMallocByteBufAllocator {
         }
     }
 
-    enum SegmentKind {
-        SEGMENT_NORMAL, // `SEGMENT_SIZE` size with pages inside.
-        SEGMENT_HUGE   // Segment with just one huge page inside.
-    }
-
     private abstract static class PagePadBefore {
         byte b000,b001,b002,b003,b004,b005,b006,b007;//  8b
         byte b010,b011,b012,b013,b014,b015,b016,b017;// 16b
@@ -2142,24 +2069,22 @@ final class MiMallocByteBufAllocator {
          * <p>
          * blockSize > 1:
          *       (1).Actual block size of a page, the page may exist in page queue,
-         *           or not: page has been abandoned or is a huge page.
+         *           or not: page has been abandoned.
          * <p>
          * blockSize = 0:
          *      (1).A slice whose segment has just been created.
          *      (2).A free span in span queue.
          *      (3).An abandoned free span.
-         *      (4).A huge page which has been marked as free.
-         *      (5).The first and last slice of continuous slices which represents a free span in span queue,
+         *      (4).The first and last slice of continuous slices which represents a free span in span queue,
          *          the intermediate spans can be ignored, as we use `span.sliceOffset` to skip intermediate spans.
          * <p>
          * blockSize = 1:
          *      (1).The last slice of a page.
          *      (2).The span which has been removed from span queue.
-         *      (3).A span which is about to be pushed into span queue or not (due to spans coalescence),
-         *          or is about to be marked as free if it's a huge page.
+         *      (3).A span which is about to be pushed into span queue or not (due to spans coalescence).
          */
         int blockSize;
-        boolean isHuge; // `true` if the page is in a huge segment (segment.kind == SEGMENT_HUGE)
+        final boolean isHuge; // true only for the allocator's shared hugePage.
 
         // Offset the block area by a random multiple of the cache line size, so that pages of the same
         // size class do not place their blocks at the same low 12 address bits. The offset comes from
@@ -2179,10 +2104,11 @@ final class MiMallocByteBufAllocator {
         final long delegateMemoryAddress;
 
         PageHotFields(Segment segment, AbstractByteBuf delegate, MiMallocByteBufAllocator allocator,
-                      long delegateMemoryAddress) {
+                      long delegateMemoryAddress, boolean isHuge) {
             this.segment = segment;
             this.delegate = delegate;
             this.allocator = allocator;
+            this.isHuge = isHuge;
             this.delegateMemoryAddress = delegateMemoryAddress;
         }
     }
@@ -2190,11 +2116,11 @@ final class MiMallocByteBufAllocator {
     static class Page extends PageHotFields {
         // Empty Page Constructor
         Page() {
-            this(null, null, null);
+            this(null, null, null, false);
         }
 
-        Page(Segment segment, AbstractByteBuf delegate, MiMallocByteBufAllocator allocator) {
-            super(segment, delegate, allocator, segment != null ? segment.delegateMemoryAddress : 0L);
+        Page(Segment segment, AbstractByteBuf delegate, MiMallocByteBufAllocator allocator, boolean isHuge) {
+            super(segment, delegate, allocator, segment != null ? segment.delegateMemoryAddress : 0L, isHuge);
         }
 
         boolean cacheIsEmpty() {
@@ -2273,7 +2199,7 @@ final class MiMallocByteBufAllocator {
             assert !this.isInFull || this.capacityBlocks == this.reservedBlocks;
             if (checkFull && this.isInFull) {
                 if (this.usedBlocks == 0 && this.blockSize > MEDIUM_BLOCK_SIZE_MAX) {
-                    // A large page holds one block, and largeOrHugePageAlloc never reuses a page of the queue,
+                    // A large page holds one block, and `largePageAlloc()` never reuses a page of the queue,
                     // so free it now.
                     heap.pageFree(this, heap.heapPageQueueOf(this));
                 } else if (this.usedBlocks == 0 // An empty page is always moved back.
@@ -2536,7 +2462,7 @@ final class MiMallocByteBufAllocator {
         int sliceOffset; // Distance from the actual page data slice (0 if a page).
 
         SpanFields(Segment segment, int adjustment, int sliceCount, Span nextSpan, Span prevSpan, int sliceIndex) {
-            super(segment, segment.delegate, segment.parent);
+            super(segment, segment.delegate, segment.parent, false);
             this.adjustment = adjustment;
             this.sliceCount = sliceCount;
             this.nextSpan = nextSpan;
@@ -2577,11 +2503,10 @@ final class MiMallocByteBufAllocator {
         // For thread-local heap:
         //     (1).The `ownerThreadId` is the id of the thread who create/reclaim this segment.
         //     (2).If `ownerThreadId` is `NO_OWNER_THREAD_ID`,
-        //         signals this segment is abandoned(the segment is in the abandoned queue), or it's a huge segment.
+        //         signals this segment is abandoned(the segment is in the abandoned queue).
         private long ownerThreadId;
         // If `ownerThreadId` is not `NO_OWNER_THREAD_ID`, then the `ownerHeap` must not be null.
-        // If `ownerThreadId` is `NO_OWNER_THREAD_ID`, then the `ownerHeap` might be null (segment in abandoned queue),
-        // or not null(huge segment).
+        // If `ownerThreadId` is `NO_OWNER_THREAD_ID`, then the `ownerHeap` might be null (segment in abandoned queue).
         private LocalHeap ownerHeap;
         private final Span[] slices;
         private final int sliceEntries; // Entries in the `slices` array, at most `SLICE_COUNT`.
@@ -2590,30 +2515,21 @@ final class MiMallocByteBufAllocator {
         private int abandonedPages;
         // Count how often this segment is visited during abandoned reclamation (to force reclaim if it takes too long).
         private int abandonedVisits;
-        private final SegmentKind kind;
-        // Only used for huge segment freeing.
-        private final AtomicLong hugeSegmentFreeOwnerThreadId = new AtomicLong(NO_OWNER_THREAD_ID);
         // The delegate's memory address, or 0 when it has none: it doesn't change while the delegate is in use.
         final long delegateMemoryAddress;
         long freeAtNano;
 
-        Segment(MiMallocByteBufAllocator parent, int segmentSize, int segmentSlices, SegmentKind kind,
-                AbstractByteBuf delegate, LocalHeap heap) {
+        Segment(MiMallocByteBufAllocator parent, int segmentSize, int segmentSlices, AbstractByteBuf delegate,
+                LocalHeap heap) {
             this.parent = parent;
             this.delegate = delegate;
-            if (kind == SEGMENT_HUGE) {
-                this.slices = new Span[1];
-                this.ownerThreadId = NO_OWNER_THREAD_ID; // Huge segments are abandoned immediately.
-            } else { // normal segment
-                this.ownerThreadId = Thread.currentThread().getId();
-                // one more slice for loop convenient.
-                this.slices = new Span[segmentSlices + 1];
-            }
+            this.ownerThreadId = Thread.currentThread().getId();
+            // one more slice for loop convenient.
+            this.slices = new Span[segmentSlices + 1];
             this.ownerHeap = heap;
             this.sliceEntries = segmentSlices;
             this.segmentSize = segmentSize;
             this.usedPages = 0;
-            this.kind = kind;
             // Must be set before the slices are created: each Span copies it in the Page constructor.
             this.delegateMemoryAddress = delegate.hasMemoryAddress() ? delegate.memoryAddress() : 0L;
             for (int i = 0; i < slices.length; i++) {
@@ -2626,12 +2542,7 @@ final class MiMallocByteBufAllocator {
             assert delegate != null;
             delegate.release();
             MiMallocByteBufAllocator allocator = this.parent;
-            if (this.kind == SEGMENT_HUGE) {
-                allocator.usedHugeMemory.addAndGet(-this.segmentSize);
-                allocator.hugeSegmentDeallocCount.incrementAndGet();
-            } else {
-                allocator.normalSegmentDeallocCount.incrementAndGet();
-            }
+            allocator.normalSegmentDeallocCount.incrementAndGet();
             allocator.usedMemory.addAndGet(-this.segmentSize);
         }
     }
@@ -2727,16 +2638,16 @@ final class MiMallocByteBufAllocator {
         Segment segment = page.segment;
         assert segment != null;
         LocalHeap ownerHeap = segment.ownerHeap;
+        assert !page.isHuge;
         // If `segment.ownerThreadId == Thread.currentThread().getId()`, means the current thread owns the `ownerHeap`,
-        // so the `ownerHeap` must not have been abandoned, so `ownerHeap` must not be null,
-        // and the segment must not be a huge segment.
+        // so the `ownerHeap` must not have been abandoned, so `ownerHeap` must not be null.
         if (segment.ownerThreadId == Thread.currentThread().getId() && ownerHeap.sharedHeapWrap == null) {
             // Event loop local free.
             freeLocal(page, block, buf, ownerHeap);
         } else {
             SharedHeapWrap sharedHeapWrap;
             final long stamp;
-            if (!page.isHuge && ownerHeap != null && (sharedHeapWrap = ownerHeap.sharedHeapWrap) != null
+            if (ownerHeap != null && (sharedHeapWrap = ownerHeap.sharedHeapWrap) != null
                     && segment.ownerThreadId == Thread.currentThread().getId()
                     && (stamp = sharedHeapWrap.lock.tryWriteLock()) != 0) {
                 try {
@@ -2765,16 +2676,11 @@ final class MiMallocByteBufAllocator {
         }
     }
 
-    // Multi-threaded-free, or free a huge block.
+    // Multi-threaded-free.
     private void freeBlockMt(Page page, Segment segment, int block) {
-        if (page.isHuge) {
-            // Huge page segments are always abandoned and can be freed immediately.
-            segmentHugePageFree(segment, page, block);
-        } else {
-            // Free the actual block by pushing it on the owning heap thread_delayed free list,
-            // or thread_free list.
-            freeBlockDelayedMt(page, block);
-        }
+        // Free the actual block by pushing it on the owning heap thread_delayed free list,
+        // or thread_free list.
+        freeBlockDelayedMt(page, block);
     }
 
     // Push a block that is owned by another thread on its page-local thread_free
@@ -2839,27 +2745,6 @@ final class MiMallocByteBufAllocator {
                 xCurrent = threadFreeList.get();
                 delegate._setInt(block, Page.tfBlock(xCurrent));
             } while (!threadFreeList.compareAndSet(xCurrent, Page.tf(Page.tfDelay(xCurrent), block)));
-        }
-    }
-
-    // Free huge block, either by another thread or current thread.
-    private void segmentHugePageFree(Segment segment, Page page, int block) {
-        // Huge page segments are always abandoned(`ownerThreadId` is null) after creation,
-        // and can be freed immediately by any thread claim it and free.
-        // If this is the last reference, the CAS should always succeed.
-        if (segment.hugeSegmentFreeOwnerThreadId.compareAndSet(NO_OWNER_THREAD_ID, Thread.currentThread().getId())) {
-            page.usedBlocks--;
-            assert page.usedBlocks == 0;
-            // The `segment.ownerHeap` should never be `null`,
-            // as only normal segment's `ownerHeap` is set to `null` when offered to the `abandonedSegmentDeque`.
-            // But a huge segment should never have been offered to the `abandonedSegmentDeque`.
-            assert segment.ownerHeap != null;
-            // This is safe.
-            // After the `hugeSegmentFreeOwnerThreadId` CAS success,
-            // this huge segment should be accessed only by current thread.
-            segment.ownerHeap.segmentPageFree(page);
-            assert segment.usedPages == 0;
-            assert segment.delegate.refCnt() == 0;
         }
     }
 
@@ -2965,7 +2850,8 @@ final class MiMallocByteBufAllocator {
                     byteBuf = heap.getMiByteBuf();
                 }
                 AbstractByteBuf delegate = page.delegate;
-                byteBuf.init(page, block, size, maxCapacity, isReAlloc, delegate, chunkHasArray, chunkHasMemoryAddress);
+                byteBuf.init(page, block, size, maxCapacity, isReAlloc, delegate, chunkHasArray, chunkHasMemoryAddress,
+                        page.blockSize);
                 page.usedBlocks++;
                 page.fastAllocQuota--;
                 return byteBuf;
@@ -3001,20 +2887,15 @@ final class MiMallocByteBufAllocator {
                 + ", blockSize=" + page.blockSize);
     }
 
-    private MiByteBuf allocateGeneric(int size, int maxCapacity, MiByteBuf byteBuf, LocalHeap heap, boolean isReAlloc) {
-        heap.genericCalls++; // for idleTick
-        // Trigger idle trim on non-shared heap.
-        heap.ensureIdleTick();
-        // Do administrative tasks every N generic allocations.
+    private boolean genericCollect(LocalHeap heap) {
         boolean heapCollected = false;
-        long heapNormalCollectNano = 0;
         if (++heap.genericCount >= 100) {
             heap.genericCollectCount += heap.genericCount;
             heap.genericCount = 0;
             // Call potential deferred free routines,
             // free delayed frees from other threads (but skip contended ones).
             heap.heapDelayedFreePartial();
-            heapNormalCollectNano = System.nanoTime();
+            long heapNormalCollectNano = System.nanoTime();
             // Collect every once in a while.
             if (heap.genericCollectCount >= HEAP_GENERIC_COLLECT_COUNT
                     || heapNormalCollectNano - heap.lastHeapNormalCollectNano > HEAP_NORMAL_COLLECT_NANOS_INTERVAL) {
@@ -3023,10 +2904,24 @@ final class MiMallocByteBufAllocator {
                 heapCollected = true;
             }
         }
-        Page page = heap.findPage(size);
+        return heapCollected;
+    }
+
+    private MiByteBuf allocateGeneric(int size, int maxCapacity, MiByteBuf byteBuf, LocalHeap heap, boolean isReAlloc) {
+        heap.genericCalls++; // for idleTick
+        // Trigger idle trim on non-shared heap.
+        heap.ensureIdleTick();
+        // Do administrative tasks every N generic allocations.
+        boolean heapCollected = genericCollect(heap);
+        Page page;
+        int largeOrHugeBlockSize = 0;
+        if (size > MEDIUM_BLOCK_SIZE_MAX) {
+            largeOrHugeBlockSize = getGoodOsAllocSize(size);
+        }
+        page = heap.findPage(size, largeOrHugeBlockSize);
         if (page == null) { // First time out of memory, try to collect and retry the allocation once more.
             heap.heapCollect(FORCE);
-            page = heap.findPage(size);
+            page = heap.findPage(size, largeOrHugeBlockSize);
         }
         if (page == null) { // out of memory
             OutOfMemoryError e = heap.lastOutOfMemoryError;
@@ -3034,26 +2929,32 @@ final class MiMallocByteBufAllocator {
             heap.lastOutOfMemoryError = null;
             throw e;
         }
-        int block = page.cachePop();
-        if (block == -1) {
-            block = popFromFreeList(page);
-        }
-        assert block > -1;
-        assert checkBlock(page, block, "allocateGeneric");
         if (byteBuf == null) {
             byteBuf = heap.getMiByteBuf();
         }
-        AbstractByteBuf delegate =  page.delegate;
-        byteBuf.init(page, block, size, maxCapacity, isReAlloc, delegate, chunkHasArray, chunkHasMemoryAddress);
-        page.usedBlocks++;
-        page.fastAllocQuota = FAST_ALLOC_QUOTA;
-        // Move page to the full queue.
-        if (!page.isHuge && page.reservedBlocks == page.usedBlocks) {
-            heap.pageToFull(page, heap.heapPageQueueOf(page));
+        if (page.isHuge) {
+            AbstractByteBuf delegate = heap.createHugeChunk(largeOrHugeBlockSize);
+            byteBuf.init(page, 0, size, maxCapacity, isReAlloc, delegate, chunkHasArray, chunkHasMemoryAddress,
+                    largeOrHugeBlockSize);
+        } else {
+            int block = page.cachePop();
+            if (block == -1) {
+                block = popFromFreeList(page);
+            }
+            assert block > -1;
+            assert checkBlock(page, block, "allocateGeneric");
+            byteBuf.init(page, block, size, maxCapacity, isReAlloc, page.delegate, chunkHasArray, chunkHasMemoryAddress,
+                    page.blockSize);
+            page.usedBlocks++;
+            page.fastAllocQuota = FAST_ALLOC_QUOTA;
+            // Move page to the full queue.
+            if (page.reservedBlocks == page.usedBlocks) {
+                heap.pageToFull(page, heap.heapPageQueueOf(page));
+            }
         }
         if (heapCollected) {
             try {
-                decayReservedSegments(heapNormalCollectNano, 8);
+                decayReservedSegments(System.nanoTime(), 8);
             } catch (Throwable t) {
                 logger.warn("Segment cache trim failed", t);
             }
@@ -3063,16 +2964,12 @@ final class MiMallocByteBufAllocator {
 
     private MiByteBuf allocateFallback(int size, int goodAllocSize, int maxCapacity, MiByteBuf buf,
                                        LocalHeap heap, boolean isReAlloc) {
-        Page page = heap.createHugePage(goodAllocSize);
-        int block = page.freeList;
-        assert block == 0;
+        AbstractByteBuf delegate = heap.createHugeChunk(goodAllocSize);
         if (buf == null) {
             buf = new MiByteBuf();
         }
-        AbstractByteBuf delegate =  page.delegate;
-        page.freeList = ((MiByteBufAdapter) delegate)._getInt(block);
-        buf.init(page, block, size, maxCapacity, isReAlloc, delegate, chunkHasArray, chunkHasMemoryAddress);
-        page.usedBlocks++;
+        buf.init(hugePage, 0, size, maxCapacity, isReAlloc, delegate, chunkHasArray, chunkHasMemoryAddress,
+                goodAllocSize);
         return buf;
     }
 
@@ -3118,8 +3015,8 @@ final class MiMallocByteBufAllocator {
     }
 
     private static int pageBin(Page page) {
-        return page.isInFull ? PAGE_QUEUE_BIN_FULL_INDEX : page.isHuge ?
-                PAGE_QUEUE_BIN_LARGE_INDEX : pageQueueIndex(page.blockSize);
+        assert !page.isHuge; // A huge page is in no queue.
+        return page.isInFull ? PAGE_QUEUE_BIN_FULL_INDEX : pageQueueIndex(page.blockSize);
     }
 
     private static int toWordSize(int size) {
@@ -3228,9 +3125,8 @@ final class MiMallocByteBufAllocator {
         }
 
         void init(Page page, int block, int length, int maxCapacity, boolean isReAlloc,
-                  AbstractByteBuf delegate, boolean hasArray, boolean hasMemoryAddress) {
+                  AbstractByteBuf delegate, boolean hasArray, boolean hasMemoryAddress, int blockSize) {
             assert page != null;
-            assert page.blockSize > 1;
             assert block > -1;
             if (!isReAlloc) {
                 resetRefCnt();
@@ -3238,9 +3134,9 @@ final class MiMallocByteBufAllocator {
                 markReaderIndex();
                 markWriterIndex();
             }
-            this.page =  page;
+            this.page = page;
             this.length = length;
-            this.maxFastCapacity = page.blockSize;
+            this.maxFastCapacity = blockSize;
             this.adjustment = block;
             maxCapacity(maxCapacity);
             this.rootParent = delegate;
@@ -3254,13 +3150,28 @@ final class MiMallocByteBufAllocator {
         @Override
         protected void deallocate() {
             assert this.adjustment > -1;
-            this.rootParent = null;
             this.tmpNioBuf = null;
             this.hasArray = false;
             this.hasMemoryAddress = false;
-            Page page = this.page;
+            MiMallocByteBufAllocator allocator = this.page.allocator;
+            Page pageTemp = this.page;
             this.page = null;
-            page.allocator.free(page, this.adjustment, this);
+            if (pageTemp.isHuge) {
+                AbstractByteBuf chunk = this.rootParent;
+                this.rootParent = null;
+                deallocateHuge(chunk, allocator);
+            } else {
+                this.rootParent = null;
+                allocator.free(pageTemp, this.adjustment, this);
+            }
+        }
+
+        private void deallocateHuge(AbstractByteBuf chunk, MiMallocByteBufAllocator allocator) {
+            int size = chunk.capacity();
+            chunk.release();
+            allocator.usedHugeMemory.addAndGet(-size);
+            allocator.hugeSegmentDeallocCount.incrementAndGet();
+            allocator.usedMemory.addAndGet(-size);
         }
 
         public ByteBuf capacity(int newCapacity) {
@@ -3283,7 +3194,11 @@ final class MiMallocByteBufAllocator {
             AbstractByteBuf oldRoot = rootParent;
             allocator.reallocate(newCapacity, maxCapacity(), this);
             oldRoot.getBytes(baseOldRootIndex, this, 0, oldCapacity);
-            allocator.free(oldPage, oldBlock, null);
+            if (oldPage.isHuge) {
+                deallocateHuge(oldRoot,  allocator);
+            } else {
+                allocator.free(oldPage, oldBlock, null);
+            }
             return this;
         }
 
@@ -3337,10 +3252,14 @@ final class MiMallocByteBufAllocator {
         }
 
         long _memoryAddress() {
-            // Use the address kept in the page instead of asking the root buffer, which would check its accessibility
-            // on every call. The root stays accessible while this buffer is in use.
+            // Not `rootParent.memoryAddress()`, which would check the accessibility of the root buffer on every call:
+            // the root stays accessible while this buffer is in use.
+            // A huge buffer is a whole chunk of its own (`adjustment` is 0), so its address is the one its chunk keeps:
+            // the shared `hugePage` has none. Any other buffer is a block of a segment, whose address its page keeps.
             // The address is 0 when the root buffer has none, and after deallocation.
-            return hasMemoryAddress ? page.delegateMemoryAddress + adjustment : 0L;
+            return hasMemoryAddress ?
+                    (page.isHuge ? ((MiByteBufAdapter) this.rootParent)._memoryAddress() :
+                     page.delegateMemoryAddress + adjustment) : 0L;
         }
 
         @Override

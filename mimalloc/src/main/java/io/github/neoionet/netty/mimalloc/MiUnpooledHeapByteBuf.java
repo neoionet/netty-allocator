@@ -98,4 +98,9 @@ final class MiUnpooledHeapByteBuf extends UnpooledHeapByteBuf implements MiByteB
     public void _setLongLE(int index, long value) {
         super._setLongLE(index, value);
     }
+
+    @Override
+    public long _memoryAddress() {
+        return 0L;
+    }
 }

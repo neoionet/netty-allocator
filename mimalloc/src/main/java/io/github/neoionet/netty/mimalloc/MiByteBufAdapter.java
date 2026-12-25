@@ -24,4 +24,11 @@ interface MiByteBufAdapter {
     void _setIntLE(int index, int value);
     void _setLong(int index, long value);
     void _setLongLE(int index, long value);
+
+    /**
+     * The memory address of this chunk, or 0 if it has none.
+     * Unlike the methods above, this is not a method of `AbstractByteBuf`: it is `memoryAddress()` without the
+     * accessibility check, so only call it while the chunk is in use.
+     */
+    long _memoryAddress();
 }

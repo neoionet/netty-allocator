@@ -18,8 +18,6 @@ package io.github.neoionet.netty.mimalloc;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.UnpooledUnsafeDirectByteBuf;
-import io.netty.util.internal.CleanableDirectBuffer;
-import io.netty.util.internal.PlatformDependent;
 import java.nio.ByteBuffer;
 
 /**
@@ -28,8 +26,11 @@ import java.nio.ByteBuffer;
  */
 final class MiUnpooledUnsafeNoCleanerDirectByteBuf extends UnpooledUnsafeDirectByteBuf implements MiByteBufAdapter {
 
+    final long memoryAddress;
+
     MiUnpooledUnsafeNoCleanerDirectByteBuf(ByteBufAllocator alloc, int initialCapacity, int maxCapacity) {
         super(alloc, initialCapacity, maxCapacity);
+        this.memoryAddress = hasMemoryAddress() ? super.memoryAddress() : 0L;
     }
 
     @Override
@@ -135,5 +136,10 @@ final class MiUnpooledUnsafeNoCleanerDirectByteBuf extends UnpooledUnsafeDirectB
     @Override
     public void _setLongLE(int index, long value) {
         super._setLongLE(index, value);
+    }
+
+    @Override
+    public long _memoryAddress() {
+        return memoryAddress;
     }
 }

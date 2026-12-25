@@ -7,6 +7,8 @@ import io.netty.buffer.UnpooledDirectByteBuf;
 
 final class MiUnpooledDirectByteBuf extends UnpooledDirectByteBuf implements MiByteBufAdapter {
 
+    final long memoryAddress;
+
     MiUnpooledDirectByteBuf(ByteBufAllocator alloc, int initialCapacity, int maxCapacity) {
         // Netty's constructor that permits expensive clean is package-private, so start with an empty buffer
         // and grow it via `capacity(int)`, which allocates through the overridden `allocateDirectBuffer(int)`.
@@ -14,6 +16,7 @@ final class MiUnpooledDirectByteBuf extends UnpooledDirectByteBuf implements MiB
         if (initialCapacity > 0) {
             capacity(initialCapacity);
         }
+        this.memoryAddress = hasMemoryAddress() ? super.memoryAddress() : 0L;
     }
 
     @Override
@@ -111,5 +114,10 @@ final class MiUnpooledDirectByteBuf extends UnpooledDirectByteBuf implements MiB
     @Override
     public void _setLongLE(int index, long value) {
         super._setLongLE(index, value);
+    }
+
+    @Override
+    public long _memoryAddress() {
+        return memoryAddress;
     }
 }
